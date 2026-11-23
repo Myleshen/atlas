@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atlas-index"
+version = "1.7.0"
+description = "Index every Markdown and HTML artifact under your scanned roots into one themed atlas.html"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Myleshen" }]
+keywords = ["index", "markdown", "html", "notes", "static-site"]
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Utilities",
+]
+
+[project.scripts]
+atlas = "atlas_index:cli"
+
+[project.urls]
+Homepage = "https://github.com/Myleshen/atlas"
+Repository = "https://github.com/Myleshen/atlas"
+Issues = "https://github.com/Myleshen/atlas/issues"
+
+[tool.setuptools]
+py-modules = ["atlas_index"]
+package-dir = { "" = "src" }
