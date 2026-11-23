@@ -9,12 +9,29 @@ Single file, standard library only.
 
 ## Install
 
+Grab the single-file script from the latest GitHub release:
+
 ```sh
-pipx install atlas-index
+curl -fsSL https://github.com/Myleshen/atlas/releases/latest/download/atlas -o ~/.local/bin/atlas && chmod +x ~/.local/bin/atlas
 ```
 
-> **Note:** the PyPI project is `atlas-index`, not `atlas`. `pip install atlas`
-> installs an unrelated package. The command it installs is still `atlas`.
+Or take the versioned tarball from the
+[latest release](https://github.com/Myleshen/atlas/releases/latest) — it holds
+`atlas`, `LICENSE`, `README.md`, `pyproject.toml` and `src/atlas_index.py`:
+
+```sh
+tar -xzf atlas-1.7.0.tar.gz
+```
+
+Every release also ships `SHA256SUMS` for both assets, so you can verify with
+both files in the same directory:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+```
+
+Configuration is optional and lives in `~/.config/atlas/config.json`; see
+[Config](#config).
 
 Markdown previews are rendered with [`cmark-gfm`](https://github.com/github/cmark-gfm).
 If it is missing, `atlas` offers to install it with `brew` (macOS) or `pacman`

@@ -3,33 +3,58 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  publish:
+  release:
     runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Tag matches pyproject version
+
+      - name: Resolve and check version
         run: |
           version=$(python3 -c "import pathlib,tomllib;print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
-          tag="${GITHUB_REF_NAME#v}"
-          if [ "$tag" != "$version" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="v$version"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [ "${tag#v}" != "$version" ]; then
             echo "tag $tag does not match pyproject version $version" >&2
             exit 1
           fi
-      - name: Build
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Self-test
+        run: python3 src/atlas_index.py --self-test
+
+      - name: Compile
+        run: python3 -m compileall src
+
+      - name: Build assets
         run: |
-          python3 -m pip install --upgrade build twine
-          python3 -m build
-          python3 -m twine check dist/*
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+          staged="build/atlas-$VERSION"
+          mkdir -p dist "$staged/src"
+          install -m 755 src/atlas_index.py dist/atlas
+          install -m 755 src/atlas_index.py "$staged/atlas"
+          install -m 644 src/atlas_index.py "$staged/src/atlas_index.py"
+          install -m 644 LICENSE README.md pyproject.toml "$staged/"
+          tar -czf "dist/atlas-$VERSION.tar.gz" -C build "atlas-$VERSION"
+          cd dist
+          sha256sum atlas "atlas-$VERSION.tar.gz" > SHA256SUMS
+          ls -l
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" \
+            dist/atlas "dist/atlas-$VERSION.tar.gz" dist/SHA256SUMS \
+            --title "$TAG" --generate-notes
