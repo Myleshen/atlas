@@ -20,7 +20,7 @@ Or take the versioned tarball from the
 `atlas`, `LICENSE`, `README.md`, `pyproject.toml` and `src/atlas_index.py`:
 
 ```sh
-tar -xzf atlas-1.8.0.tar.gz
+tar -xzf atlas-1.9.0.tar.gz
 ```
 
 Every release also ships `SHA256SUMS` for both assets, so you can verify with
@@ -44,9 +44,13 @@ atlas              # rescan, rewrite ~/atlas.html
 atlas open         # rescan, then open the index in the browser
 atlas review ~/dev/project/plan.html   # acknowledge artifacts
 atlas review --all                     # acknowledge everything in the inbox
+atlas archive      # plan moving artifacts older than 6 months into ~/archive
+atlas archive --apply                  # do it; files in a git repo are never moved
+atlas archive --story PER-1234         # one ticket, whatever the file age
 atlas theme ~/dev/project/plan.html    # inject/refresh the house theme
 atlas theme --all                      # theme every indexed HTML file
 atlas --self-test  # run the built-in assert-based checks
+atlas help         # the full command guide, written for agents
 ```
 
 Review markers: `review: true` in a Markdown front-matter block, or
@@ -55,6 +59,17 @@ removes the marker, so the file drops out of the inbox.
 
 `atlas theme` replaces an existing `<style data-atlas-theme>` block, so it is
 safe to re-run.
+
+`atlas archive` is a dry run unless you pass `--apply`, and it never moves a
+file inside a git repo. `atlas archive --list` shows what it holds.
+
+A file's story comes from the file first, in this order: a `story:` or `ticket:`
+key in Markdown front matter, an `<meta name="atlas-story" content="PER-1234">`
+tag in an HTML page, then an id in the path (`~/dev/p/PER-1234/plan.md`).
+`--by story` archives tagged files flat into `~/archive/stories/<ID>/`; files
+without a story fall back to the quarter bucket as before. `--story <ID>`
+selects only that ticket and ignores `--older-than`, which is how you close one
+story in one go.
 
 ## Config
 
@@ -70,13 +85,15 @@ you leave out keeps its default.
     "dot-files": "~/dot-files"
   },
   "exclude_paths": ["~/dev/obsidian-notes", "~/dev/resume/sources"],
-  "output": "~/atlas.html"
+  "output": "~/atlas.html",
+  "archive": "~/archive"
 }
 ```
 
 - `roots` — display label to directory, in the order the index shows them.
 - `exclude_paths` — whole subtrees to skip (full paths, not basenames).
 - `output` — where the index is written.
+- `archive` — where `atlas archive` moves stale artifacts.
 
 A malformed `config.json` prints a warning and falls back to the defaults.
 State lives in `~/.config/atlas/state.json`, rendered previews in

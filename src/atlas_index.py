@@ -13,8 +13,11 @@ review marker) so they leave the inbox at the top of the index.
 
 from __future__ import annotations
 
+import calendar
+import contextlib
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -22,9 +25,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -67,21 +71,27 @@ OUTPUT = HOME / "atlas.html"
 STATE = HOME / ".config" / "atlas" / "state.json"
 STATE_KEYS = ("title", "summary", "project", "kind", "first_seen", "last_seen", "removed_on")
 PREVIEW_DIR = HOME / ".cache" / "atlas" / "preview"
+ARCHIVE = HOME / "archive"
+MANIFEST = HOME / ".config" / "atlas" / "archive.json"
 
 # Preview rendering is one cmark process per file; a handful in flight hides the
 # fork cost without hammering the machine.
 WORKERS = min(8, os.cpu_count() or 4)
 
+# The readdir of an unhealthy directory can block forever, so a root that overruns
+# is skipped for this run instead of hanging the whole index.
+WALK_TIMEOUT = 20  # seconds before a wedged root is skipped for this run
+
 CONFIG = HOME / ".config" / "atlas" / "config.json"
 
 
 def apply_config(path: Path = CONFIG) -> None:
-    """Let `config.json` override ROOTS, EXCLUDE_PATHS and OUTPUT.
+    """Let `config.json` override ROOTS, EXCLUDE_PATHS, OUTPUT and ARCHIVE.
 
     Absent config, the defaults above stand. Malformed config warns and keeps
     the defaults rather than failing the whole run.
     """
-    global ROOTS, EXCLUDE_PATHS, OUTPUT
+    global ROOTS, EXCLUDE_PATHS, OUTPUT, ARCHIVE
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -97,6 +107,8 @@ def apply_config(path: Path = CONFIG) -> None:
         EXCLUDE_PATHS = {Path(raw).expanduser() for raw in cfg["exclude_paths"]}
     if "output" in cfg:
         OUTPUT = Path(cfg["output"]).expanduser()
+    if "archive" in cfg:
+        ARCHIVE = Path(cfg["archive"]).expanduser()
 
 
 apply_config()
@@ -342,23 +354,65 @@ def fmt_mtime(mtime: float) -> str:
 # --- scanning ----------------------------------------------------------------
 
 
-def iter_files() -> list[tuple[str, Path]]:
+def walk_root(label: str, root: Path) -> list[tuple[str, Path]]:
     found: list[tuple[str, Path]] = []
-    for label, root in ROOTS:
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in EXCLUDE_DIRS and (here / name) not in EXCLUDE_PATHS
+        ]
+        for name in filenames:
+            path = here / name
+            if path.suffix.lower() in INDEX_EXTS and path not in EXCLUDE_FILES:
+                found.append((label, path))
+    return found
+
+
+def iter_files(
+    roots: list[tuple[str, Path]] | None = None,
+) -> tuple[list[tuple[str, Path]], list[Path]]:
+    """Walk every root in its own daemon thread; return (files, skipped roots).
+
+    One global deadline, so N wedged roots cost ~WALK_TIMEOUT total. Daemon
+    threads because a hung readdir must not block interpreter exit.
+    """
+    walked: dict[str, list[tuple[str, Path]]] = {}
+    broken: set[str] = set()
+
+    def record(label: str, root: Path) -> None:
+        try:
+            walked[label] = walk_root(label, root)
+        except OSError:
+            walked[label] = []
+            broken.add(label)
+
+    threads: list[tuple[str, Path, threading.Thread]] = []
+    for label, root in roots or ROOTS:
         if not root.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
-            here = Path(dirpath)
-            dirnames[:] = [
-                name
-                for name in dirnames
-                if name not in EXCLUDE_DIRS and (here / name) not in EXCLUDE_PATHS
-            ]
-            for name in filenames:
-                path = here / name
-                if path.suffix.lower() in INDEX_EXTS and path not in EXCLUDE_FILES:
-                    found.append((label, path))
-    return found
+        thread = threading.Thread(target=record, args=(label, root), daemon=True)
+        thread.start()
+        threads.append((label, root, thread))
+
+    deadline = time.monotonic() + WALK_TIMEOUT
+    found: list[tuple[str, Path]] = []
+    skipped: list[Path] = []
+    for label, root, thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            print(
+                f"atlas: skipping {home_rel(root)}: still walking after {WALK_TIMEOUT}s",
+                file=sys.stderr,
+            )
+            skipped.append(root)
+            continue
+        if label in broken:
+            skipped.append(root)  # unreadable is not proof the files went away
+            continue
+        found.extend(walked.get(label, []))  # a crashed thread logs itself; keep going
+    return found, skipped
 
 
 def read_text(path: Path) -> str | None:
@@ -368,11 +422,12 @@ def read_text(path: Path) -> str | None:
         return None
 
 
-def scan() -> list[dict]:
+def scan() -> tuple[list[dict], list[Path]]:
     roots = dict(ROOTS)
+    found, skipped = iter_files()
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        results = pool.map(lambda found: scan_one(found, roots), iter_files())
-        return [item for item in results if item is not None]
+        results = pool.map(lambda item: scan_one(item, roots), found)
+        return [item for item in results if item is not None], skipped
 
 
 def scan_one(found: tuple[str, Path], roots: dict[str, Path]) -> dict | None:
@@ -398,6 +453,7 @@ def scan_one(found: tuple[str, Path], roots: dict[str, Path]) -> dict | None:
         "broken": broken,
         "missing": missing,
         "marked": has_marker(text, is_md),
+        "story": detect_story(path, text, is_md),
     }
 
 
@@ -428,7 +484,9 @@ def save_state(files: dict[str, dict]) -> None:
     STATE.write_text(data, encoding="utf-8")
 
 
-def reconcile(items: list[dict], state: dict[str, dict]) -> tuple[dict[str, dict], list[dict]]:
+def reconcile(
+    items: list[dict], state: dict[str, dict], skipped: tuple[Path, ...] | list[Path] = ()
+) -> tuple[dict[str, dict], list[dict]]:
     """Merge today's scan into the state; return (new state, tombstones)."""
     today = date.today().isoformat()
     merged: dict[str, dict] = {}
@@ -454,6 +512,10 @@ def reconcile(items: list[dict], state: dict[str, dict]) -> tuple[dict[str, dict
         if not any(root in Path(key).parents for root in live):
             merged[key] = entry
             continue
+        # Nor does a root skipped this run (wedged or unreadable walk) prove deletion.
+        if any(root in Path(key).parents for root in skipped):
+            merged[key] = entry
+            continue
         tomb = {k: entry.get(k) for k in STATE_KEYS}
         tomb["removed_on"] = tomb.get("removed_on") or today
         merged[key] = tomb
@@ -464,6 +526,181 @@ def reconcile(items: list[dict], state: dict[str, dict]) -> tuple[dict[str, dict
 def inbox_items(items: list[dict]) -> list[dict]:
     """Only artifacts an agent explicitly marked; nothing queues by default."""
     return [item for item in items if item["kind"] == "artifact" and item.get("marked")]
+
+
+# --- archive -----------------------------------------------------------------
+
+AGE_RE = re.compile(r"\A(\d+)([mwd])\Z")
+STORY_RE = re.compile(r"\b([A-Za-z]{2,6})-(\d{1,6})\b")
+# Ticket ids become directory names, so only the canonical shape is accepted.
+STORY_ID_RE = re.compile(r"[A-Za-z]{2,6}-\d{1,6}")
+# Same tag shape as the review marker, but carrying an id in `content`.
+HTML_STORY_RE = re.compile(
+    r"(?is)<meta\b(?=[^>]*\bname\s*=\s*[\"']?atlas-story[\"']?)[^>]*>"
+)
+HTML_CONTENT_RE = re.compile(r"(?is)\bcontent\s*=\s*(?:([\"'])(.*?)\1|([^\s>\"']+))")
+BUCKETS = ("quarter", "month", "week", "story")
+
+
+def parse_age(value: str, today: date | None = None) -> date:
+    """Cutoff date for `--older-than`: <N>m months, <N>w weeks, <N>d days or YYYY-MM-DD."""
+    today = today or date.today()
+    match = AGE_RE.match(value)
+    if not match:
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise ValueError(value) from None
+    count, unit = int(match.group(1)), match.group(2)
+    if unit == "d":
+        return today - timedelta(days=count)
+    if unit == "w":
+        return today - timedelta(weeks=count)
+    # Calendar months, clamping the day (31 May - 6m = 30 Nov).
+    month = today.month - count
+    year = today.year + (month - 1) // 12
+    month = (month - 1) % 12 + 1
+    return date(year, month, min(today.day, calendar.monthrange(year, month)[1]))
+
+
+def bucket_for(when: date, by: str = "quarter") -> str:
+    """Bucket name for a date; `story` falls back to the quarter."""
+    if by == "month":
+        return when.strftime("%Y-%m")
+    if by == "week":
+        iso = when.isocalendar()
+        return f"{iso.year}-W{iso.week:02d}"
+    return f"{when.year}-Q{(when.month - 1) // 3 + 1}"
+
+
+def normalize_story(value: str) -> str | None:
+    """A ticket id in canonical uppercase form, or None."""
+    text = value.strip().strip("\"'").strip().upper()
+    return text if STORY_ID_RE.fullmatch(text) else None
+
+
+def story_of(path: Path) -> str | None:
+    """Ticket id (PER-1234) found anywhere in the path, uppercased."""
+    match = STORY_RE.search(str(path))
+    return normalize_story(match.group(0)) if match else None
+
+
+def story_from_text(text: str, is_md: bool) -> str | None:
+    """Ticket id from front matter (`story:`/`ticket:`) or an atlas-story meta tag."""
+    if is_md:
+        block = FRONT_MATTER_RE.match(text)
+        if not block:
+            return None
+        for line in block.group(1).splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key.strip().lower() in ("story", "ticket"):
+                found = normalize_story(value)
+                if found:
+                    return found
+        return None
+    for tag in HTML_STORY_RE.finditer(text):
+        content = HTML_CONTENT_RE.search(tag.group(0))
+        if content:
+            found = normalize_story(content.group(2) or content.group(3))
+            if found:
+                return found
+    return None
+
+
+def detect_story(path: Path, text: str, is_md: bool) -> str | None:
+    """Front matter first, then an HTML meta tag, then an id in the path."""
+    return story_from_text(text, is_md) or story_of(path)
+
+
+def dest_for(bucket: str, path: Path) -> Path:
+    """Story buckets are flat; date buckets mirror the path under HOME."""
+    if bucket.startswith("stories/"):
+        return ARCHIVE / bucket / path.name
+    return ARCHIVE / bucket / path.relative_to(HOME)
+
+
+def in_repo(path: Path) -> bool:
+    """True when a `.git` entry sits in the file's directory or an ancestor up to HOME."""
+    for parent in path.parents:
+        if (parent / ".git").exists():
+            return True
+        if parent == HOME:
+            break
+    return False
+
+
+def unique_dest(dest: Path) -> Path:
+    """First free path: `dest`, then `dest-1`, `dest-2`, ... before the suffix."""
+    if not dest.exists():
+        return dest
+    n = 1
+    while True:
+        candidate = dest.with_name(f"{dest.stem}-{n}{dest.suffix}")
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def human_size(size: float) -> str:
+    """B/KB/MB with one decimal from 1 KB, and no trailing `.0`."""
+    if size < 1024:
+        return f"{int(size)} B"
+    if size < 1024 * 1024:
+        value, unit = size / 1024, "KB"
+    else:
+        value, unit = size / (1024 * 1024), "MB"
+    text = f"{value:.1f}"
+    return f"{text.removesuffix('.0')} {unit}"
+
+
+def prune_empty(start: Path) -> None:
+    """rmdir directories the move emptied, walking up but never past its root."""
+    found = root_of(start)
+    if found is None:
+        return
+    _, root = found
+    current = start
+    while current != root:
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+def load_manifest() -> dict:
+    """Archive manifest; a missing or corrupt file reads as empty."""
+    try:
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"version": 1, "items": []}
+    except (OSError, ValueError) as err:
+        print(f"atlas: ignoring bad manifest {MANIFEST}: {err}", file=sys.stderr)
+        return {"version": 1, "items": []}
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return {"version": 1, "items": []}
+    return {"version": 1, "items": [i for i in items if isinstance(i, dict)]}
+
+
+def save_manifest(items: list[dict]) -> None:
+    """Write the manifest atomically: a temp file beside it, then os.replace."""
+    MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(
+        {"version": 1, "items": sorted(items, key=lambda i: i.get("dest", ""))},
+        indent=2,
+    )
+    fd, tmp = tempfile.mkstemp(dir=MANIFEST.parent, prefix=".archive-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+        os.replace(tmp, MANIFEST)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --- rendering ---------------------------------------------------------------
@@ -790,7 +1027,7 @@ def tomb_item(entry: dict) -> dict | None:
     }
 
 
-def build_html(items: list[dict], tombstones: list[dict]) -> str:
+def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) -> str:
     generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     n_art = sum(1 for i in items if i["kind"] == "artifact")
     n_doc = len(items) - n_art
@@ -816,6 +1053,27 @@ def build_html(items: list[dict], tombstones: list[dict]) -> str:
         else ""
     )
     roots = " · ".join(f"~/{name}" for name, _ in ROOTS)
+    # A separate section, after #artifacts: the client-side JS never touches it.
+    archive_buckets: dict[str, list[dict]] = {}
+    for entry in archived:
+        archive_buckets.setdefault(str(entry.get("bucket", "")), []).append(entry)
+    archive_rows = "".join(
+        f'<tr><td><a href="{esc((ARCHIVE / bucket).as_uri())}">{esc(bucket)}</a></td>'
+        f"<td>{len(entries)}</td>"
+        f"<td>{human_size(sum(int(e.get('size', 0)) for e in entries))}</td></tr>"
+        for bucket, entries in sorted(archive_buckets.items(), reverse=True)
+    )
+    archive_section = (
+        '<section id="archive">'
+        '<h2 id="archive-heading">archive</h2>'
+        f'<details data-key="archive"><summary>Archive ({len(archived)} files · '
+        f"{human_size(sum(int(e.get('size', 0)) for e in archived))})</summary>"
+        '<table class="t"><thead><tr><th>bucket</th><th>files</th><th>size</th>'
+        f"</tr></thead><tbody>{archive_rows}</tbody></table></details></section>"
+        if archived
+        else ""
+    )
+    archive_meta = f" · {len(archived)} archived" if archived else ""
     # Collapsed by default and absent entirely while there is nothing removed.
     removed_section = (
         '<section id="removed">'
@@ -842,7 +1100,7 @@ def build_html(items: list[dict], tombstones: list[dict]) -> str:
 <body>
 <header>
 <h1 id="atlas">atlas</h1>
-<p class="meta">Generated {generated} · {n_art} artifacts · {n_doc} docs{review_meta} · {len(tombstones)} removed</p>
+<p class="meta">Generated {generated} · {n_art} artifacts · {n_doc} docs{review_meta} · {len(tombstones)} removed{archive_meta}</p>
 <p class="meta">Roots: {esc(roots)}</p>
 </header>
 <section id="artifacts">
@@ -863,6 +1121,7 @@ def build_html(items: list[dict], tombstones: list[dict]) -> str:
 </div>
 <div id="flat" hidden><table class="t"><thead><tr><th>artifact</th><th>modified</th><th>summary</th></tr></thead><tbody></tbody></table></div>
 </section>
+{archive_section}
 {removed_section}
 <script>{JS}</script>
 </body>
@@ -874,6 +1133,8 @@ def build_html(items: list[dict], tombstones: list[dict]) -> str:
 
 
 def self_test() -> None:
+    global ARCHIVE  # the flat-layout check points the archive at a temp dir
+    global ROOTS, WALK_TIMEOUT, walk_root  # the scan checks fake these three
     fm = "---\ntitle: x\n---\n\n# Real Title\n\nBody text here.\n"
     assert strip_front_matter(fm).lstrip().startswith("# Real Title")
     assert markdown_title(fm, "stem") == "Real Title"
@@ -1034,6 +1295,50 @@ def self_test() -> None:
     )
     assert merged[tomb["path"]]["removed_on"] is None and tombs == []
 
+    # A skipped root keeps its entries: a wedged walk is not a deletion.
+    gone = {"title": "Gone", "summary": "", "removed_on": None}
+    merged, tombs = reconcile([], {"/h/dev/gone.md": gone}, skipped=[Path("/h/dev")])
+    assert merged["/h/dev/gone.md"]["removed_on"] is None and tombs == []
+
+    # Same under a root that really exists, so the live-root guard cannot be why.
+    with tempfile.TemporaryDirectory() as tmp:
+        saved, ROOTS = ROOTS, (("t", Path(tmp)),)
+        try:
+            key = str(Path(tmp) / "gone.md")
+            merged, tombs = reconcile([], {key: gone}, skipped=[Path(tmp)])
+            assert merged[key]["removed_on"] is None and tombs == []
+            assert len(reconcile([], {key: gone})[1]) == 1  # unskipped: tombstones
+        finally:
+            ROOTS = saved
+
+    # A root still walking at the deadline is skipped; the rest still return.
+    with tempfile.TemporaryDirectory() as tmp:
+        slow, fast = Path(tmp) / "slow", Path(tmp) / "fast"
+        slow.mkdir()
+        fast.mkdir()
+        fake = [("fast", fast / "a.md"), ("fast", fast / "b.md")]
+
+        def fake_walk(label: str, _root: Path) -> list[tuple[str, Path]]:
+            if label == "slow":
+                time.sleep(5)
+                return []
+            return fake
+
+        real_walk, real_timeout = walk_root, WALK_TIMEOUT
+        err = io.StringIO()
+        start = time.monotonic()
+        try:
+            WALK_TIMEOUT, walk_root = 0.2, fake_walk
+            with contextlib.redirect_stderr(err):
+                found, skipped = iter_files([("slow", slow), ("fast", fast)])
+            elapsed = time.monotonic() - start
+        finally:
+            WALK_TIMEOUT, walk_root = real_timeout, real_walk
+        assert skipped == [slow], skipped
+        assert found == fake, found
+        assert elapsed < 2, elapsed
+        assert "still walking after 0.2s" in err.getvalue(), err.getvalue()
+
     # Theme injection: add once, refresh in place, refuse a page with no <head>.
     page = "<html><head><title>x</title></head><body></body></html>"
     once = theme_html(page)
@@ -1045,6 +1350,132 @@ def self_test() -> None:
     assert refreshed is not None and refreshed.count("data-atlas-theme") == 1
     assert "--bg:#0f1113" in refreshed and "--bg:#fff" not in refreshed
     assert theme_html("<html><body>x</body></html>") is None
+
+    # Archive: calendar-aware ages, buckets, ticket ids and section rendering.
+    ref = date(2026, 5, 17)
+    assert parse_age("6m", ref) == date(2025, 11, 17)
+    assert parse_age("6m", date(2026, 5, 31)) == date(2025, 11, 30)  # day clamps
+    assert parse_age("2w", ref) == date(2026, 5, 3)
+    assert parse_age("30d", ref) == date(2026, 4, 17)
+    assert parse_age("2026-01-01", ref) == date(2026, 1, 1)
+    try:
+        parse_age("soon", ref)
+        raise AssertionError("parse_age accepted a bad value")
+    except ValueError:
+        pass
+    assert bucket_for(date(2026, 5, 17)) == "2026-Q2"
+    assert bucket_for(date(2026, 5, 17), "month") == "2026-05"
+    assert bucket_for(date(2026, 5, 17), "week") == "2026-W20"
+    assert bucket_for(date(2026, 1, 1)) == "2026-Q1"
+    assert story_of(Path("/x/PER-1234/docs/plan.md")) == "PER-1234"
+    assert story_of(Path("/x/docs/plan.md")) is None
+
+    # Story detection: front matter beats the path, then a meta tag, then the path.
+    assert story_from_text('---\nstory: "per-1234"\n---\n# T\n', True) == "PER-1234"
+    assert story_from_text("---\nTicket: PER-7\n---\n", True) == "PER-7"
+    assert story_from_text("---\nstory: PER-1 PER-2\n---\n", True) is None  # multi-value
+    assert story_from_text("# T\n\nstory: PER-1\n", True) is None  # outside front matter
+    assert story_from_text('<meta name="atlas-story" content="per-42">', False) == "PER-42"
+    assert story_from_text("<META CONTENT='PER-8' NAME=atlas-story>", False) == "PER-8"
+    assert story_from_text('<meta name="atlas-story" content="PER-1 PER-2">', False) is None
+    assert detect_story(Path("/x/ZZ-9/n.md"), "---\nstory: PER-1234\n---\n", True) == "PER-1234"
+    assert detect_story(Path("/x/QQ-9/n.md"), "---\nstory: nope\n---\n", True) == "QQ-9"
+    assert detect_story(Path("/x/PER-1234/docs/plan.md"), "plain", True) == "PER-1234"
+    assert detect_story(Path("/x/docs/plan.md"), "plain", True) is None
+    assert "atlas archive --story" in HELP and "review: true" in HELP  # agent contract
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved, ARCHIVE = ARCHIVE, Path(tmp)
+        try:
+            flat = dest_for("stories/PER-1", HOME / "dev" / "p" / "x.md")
+            assert flat == ARCHIVE / "stories" / "PER-1" / "x.md"
+            flat.parent.mkdir(parents=True)
+            flat.write_text("x", encoding="utf-8")
+            assert unique_dest(flat).name == "x-1.md"
+            assert dest_for("2026-Q2", HOME / "dev" / "p" / "x.md") == (
+                ARCHIVE / "2026-Q2" / "dev" / "p" / "x.md"
+            )
+        finally:
+            ARCHIVE = saved
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        repo = base / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / "child.md").write_text("x", encoding="utf-8")
+        (base / "outside.md").write_text("x", encoding="utf-8")
+        assert in_repo(repo / "child.md")
+        assert not in_repo(base / "outside.md")
+        dest = base / "plan.html"
+        dest.write_text("x", encoding="utf-8")
+        assert unique_dest(dest) == base / "plan-1.html"
+        (base / "plan-1.html").write_text("x", encoding="utf-8")
+        assert unique_dest(dest) == base / "plan-2.html"
+
+    assert human_size(812) == "812 B"
+    assert human_size(2048) == "2 KB"
+    assert human_size(12.4 * 1024) == "12.4 KB"
+
+    arch = {
+        "path": str(HOME / "dev" / "p" / "x.md"),
+        "dest": str(ARCHIVE / "2026-Q2" / "dev" / "p" / "x.md"),
+        "bucket": "2026-Q2", "archived_on": "2026-05-17", "size": 812,
+    }
+    page = build_html([art("dev", "p/x.md")], [tomb], [arch])
+    assert 'id="archive"' in page and 'data-key="archive"' in page
+    assert (ARCHIVE / "2026-Q2").as_uri() in page
+    assert "1 archived" in page
+    assert page.index('id="artifacts"') < page.index('id="archive"') < page.index('id="removed"')
+    assert 'id="archive"' not in build_html([art("dev", "p/x.md")], [])
+
+    # CLI: --story ignores age, rejects a bad id, and --list puts stories last.
+    script = Path(__file__).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        (home / "dev" / "p").mkdir(parents=True)
+        (home / "dev" / "p" / "fresh.md").write_text(
+            "---\nstory: PER-1234\n---\n# F\n", encoding="utf-8"
+        )
+        env = {**os.environ, "HOME": str(home)}
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(script), "archive", *args],
+                env=env, capture_output=True, text=True, timeout=120, check=False,
+            )
+
+        done = run("--story", "PER-1234")
+        assert done.returncode == 0, done.stderr
+        assert "1 file for PER-1234 -> ~/archive (dry run" in done.stdout, done.stdout
+        assert "stories/PER-1234" in done.stdout
+        assert (home / "dev" / "p" / "fresh.md").exists()  # a fresh file stays put
+
+        bad = run("--story", "PER")
+        assert bad.returncode == 2 and "atlas: bad story: PER" in bad.stderr, bad.stderr
+
+        (home / ".config" / "atlas").mkdir(parents=True)
+        (home / ".config" / "atlas" / "archive.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "items": [
+                        {"path": "/a", "dest": "/a", "bucket": "stories/AA-1",
+                         "archived_on": "2026-02-01", "size": 1},
+                        {"path": "/b", "dest": "/b", "bucket": "2026-Q2",
+                         "archived_on": "2026-01-01", "size": 1},
+                        {"path": "/c", "dest": "/c", "bucket": "stories/ZZ-9",
+                         "archived_on": "2026-03-01", "size": 1},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        listed = run("--list")
+        assert listed.returncode == 0, listed.stderr
+        lines = listed.stdout.splitlines()
+        assert lines[1].startswith("2026-Q2"), lines
+        assert lines[2].startswith("stories/ZZ-9"), lines
+        assert lines[3].startswith("stories/AA-1"), lines
 
 
 # --- dependencies and markdown previews --------------------------------------
@@ -1137,7 +1568,9 @@ def prune_previews(keep: set[Path]) -> None:
 # --- main --------------------------------------------------------------------
 
 
-def write_index(items: list[dict], state: dict[str, dict]) -> str:
+def write_index(
+    items: list[dict], state: dict[str, dict], skipped: tuple[Path, ...] | list[Path] = ()
+) -> str:
     """Previews, state reconcile, rewrite OUTPUT; return the summary line."""
     if ensure_deps():
         markdown = [i for i in items if i["path"].suffix.lower() in MD_EXTS]
@@ -1146,11 +1579,13 @@ def write_index(items: list[dict], state: dict[str, dict]) -> str:
             for item, preview in zip(markdown, previews):
                 item["preview"] = preview
         prune_previews({i["preview"] for i in items if i.get("preview")})
-    merged, tombstones = reconcile(items, state)
+    merged, tombstones = reconcile(items, state, skipped)
     save_state(merged)
     n_art = sum(1 for i in items if i["kind"] == "artifact")
     n_roots = len({i["project"] for i in items})
-    OUTPUT.write_text(build_html(items, tombstones), encoding="utf-8")
+    OUTPUT.write_text(
+        build_html(items, tombstones, load_manifest()["items"]), encoding="utf-8"
+    )
     return (
         f"atlas: {n_art} artifacts, {len(items) - n_art} docs, "
         f"{len(inbox_items(items))} to review, {len(tombstones)} removed, "
@@ -1192,7 +1627,8 @@ def theme(args: list[str]) -> int:
         print("usage: atlas theme <path>... | atlas theme --all", file=sys.stderr)
         return 2
     if args == ["--all"]:
-        targets = [i["path"] for i in scan() if i["path"].suffix.lower() in HTML_EXTS]
+        items, _skipped = scan()
+        targets = [i["path"] for i in items if i["path"].suffix.lower() in HTML_EXTS]
     else:
         found, code = resolve_targets(args)
         if found is None:
@@ -1220,7 +1656,8 @@ def theme(args: list[str]) -> int:
                 continue
         themed += 1
     print(f"atlas: themed {themed} files")
-    print(write_index(scan(), load_state()))
+    items, skipped = scan()
+    print(write_index(items, load_state(), skipped))
     return 0
 
 
@@ -1230,7 +1667,8 @@ def review(args: list[str]) -> int:
         print("usage: atlas review <path>... | atlas review --all", file=sys.stderr)
         return 2
     if args == ["--all"]:
-        targets = [i["path"] for i in inbox_items(scan())]
+        items, _skipped = scan()
+        targets = [i["path"] for i in inbox_items(items)]
     else:
         targets, code = resolve_targets(args)
         if targets is None:
@@ -1238,15 +1676,296 @@ def review(args: list[str]) -> int:
     for path in targets:
         strip_marker_file(path)
     print(f"atlas: {len(targets)} reviewed")
-    print(write_index(scan(), load_state()))
+    items, skipped = scan()
+    print(write_index(items, load_state(), skipped))
+    return 0
+
+
+def archive_list() -> int:
+    """Show what the manifest holds, grouped by bucket."""
+    items = load_manifest()["items"]
+    if not items:
+        print("atlas: nothing archived yet")
+        return 0
+    total = sum(int(i.get("size", 0)) for i in items)
+    files = "file" if len(items) == 1 else "files"
+    print(f"atlas: {len(items)} archived {files}, {human_size(total)}")
+    buckets: dict[str, list[dict]] = {}
+    for item in items:
+        buckets.setdefault(str(item.get("bucket", "")), []).append(item)
+    dated = sorted(bucket for bucket in buckets if not bucket.startswith("stories/"))
+    stories = sorted(bucket for bucket in buckets if bucket.startswith("stories/"))
+    stories.sort(
+        key=lambda bucket: max(str(e.get("archived_on", "")) for e in buckets[bucket]),
+        reverse=True,
+    )
+    for bucket in dated + stories:
+        entries = buckets[bucket]
+        size = sum(int(e.get("size", 0)) for e in entries)
+        print(
+            f"{bucket}  {len(entries)} {'file' if len(entries) == 1 else 'files'}  "
+            f"{human_size(size)}  {home_rel(ARCHIVE / bucket)}"
+        )
+    return 0
+
+
+def archive_restore(value: str, apply_move: bool) -> int:
+    """Move one manifest entry back to its original path."""
+    manifest = load_manifest()
+    probe = str(Path(value).expanduser())
+    match = next(
+        (i for i in manifest["items"] if probe in (i.get("path"), i.get("dest"))),
+        None,
+    )
+    if match is None:
+        print(f"atlas: not in the archive: {value}", file=sys.stderr)
+        return 1
+    dest, original = Path(match["dest"]), Path(match["path"])
+    if original.exists():
+        print(f"atlas: original already exists: {home_rel(original)}", file=sys.stderr)
+        return 1
+    if not apply_move:
+        print(f"atlas: would restore {home_rel(dest)} -> {home_rel(original)}")
+        return 0
+    try:
+        original.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(dest), str(original))
+    except OSError as err:
+        print(f"atlas: could not restore {home_rel(dest)}: {err}", file=sys.stderr)
+        return 1
+    try:
+        save_manifest([i for i in manifest["items"] if i is not match])
+    except OSError as err:
+        print(f"atlas: could not write manifest: {err}", file=sys.stderr)
+        return 1
+    print("atlas: restored 1 file")
+    items, skipped = scan()
+    print(write_index(items, load_state(), skipped))
+    return 0
+
+
+ARCHIVE_USAGE = (
+    "usage: atlas archive [--older-than 6m] [--by quarter|month|week|story] "
+    "[--story <ID>] [--apply] [--list] [--restore <path>]"
+)
+
+HELP = f"""\
+atlas — one index of every Markdown/HTML artifact under your roots.
+
+USAGE
+  atlas                   rescan, rewrite ~/atlas.html, print one summary line
+  atlas open              rescan, then open the index in the browser
+  atlas theme <path>...   apply or refresh the house style on HTML artifacts
+  atlas review <path>...  remove review markers, then refresh
+  atlas review --all      acknowledge everything in the inbox
+  atlas archive [opts]    plan moving stale artifacts into ~/archive
+  atlas help              this text
+  atlas --self-test       built-in checks of the parsing logic
+
+AFTER ANY ARTIFACT EDIT
+  Run `atlas`. Never hand-edit ~/atlas.html — each run rewrites it whole.
+
+MARK FOR REVIEW (only when a human must look)
+  Markdown: a `review: true` line inside the leading --- front matter.
+  HTML:     <meta name="atlas-review" content="1"> in the head.
+  Editing a file never queues it; the marker does. `atlas review` removes it.
+
+HOUSE STYLE (HTML artifacts)
+  Run `atlas theme <path>`. It injects or refreshes <style data-atlas-theme>;
+  never hand-edit that block. Do not run `atlas theme --all` on app shells.
+
+ARCHIVE (moves files; a dry run unless --apply)
+  atlas archive [--older-than 6m] [--by quarter|month|week|story]
+  atlas archive --story PER-1234   one ticket, ignores --older-than
+  atlas archive --apply            perform the move
+  atlas archive --list             show what is already archived
+  atlas archive --restore <path> [--apply]
+  A file's story comes from front matter `story:`/`ticket:`, then
+  <meta name="atlas-story" content="PER-1234">, then a ticket id in the path.
+  Story files land flat in ~/archive/stories/<ID>/.
+  Files inside a git repo and files marked for review are never archived.
+  Show the dry-run plan and get a human's OK before adding --apply.
+
+SCAN
+  Roots are walked in parallel. A root still walking after {WALK_TIMEOUT} seconds
+  is skipped for that run with a warning; its existing index entries stay put.
+
+FILES
+  ~/atlas.html                          generated index
+  ~/.config/atlas/state.json            seen files, tombstones, story ids
+  ~/.config/atlas/archive.json          archive manifest
+  ~/.cache/atlas/preview/               rendered Markdown previews
+  ~/.config/atlas/config.json           optional: roots, exclude_paths,
+                                        output, archive
+
+EXIT CODES
+  0 ok · 1 refused or failed (not under a scanned root, missing file,
+  restore conflict) · 2 bad usage
+"""
+
+
+def archive(args: list[str]) -> int:
+    """Move stale artifacts into the archive; a dry run unless `--apply`."""
+    older, by = "6m", "quarter"
+    apply_move = list_only = False
+    restore: str | None = None
+    story: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--apply":
+            apply_move = True
+        elif arg == "--list":
+            list_only = True
+        elif arg in ("--older-than", "--by", "--restore", "--story"):
+            i += 1
+            if i >= len(args) or args[i].startswith("--"):
+                print(ARCHIVE_USAGE, file=sys.stderr)
+                return 2
+            if arg == "--older-than":
+                older = args[i]
+            elif arg == "--by":
+                by = args[i]
+            elif arg == "--story":
+                story = args[i]
+            else:
+                restore = args[i]
+        else:
+            print(ARCHIVE_USAGE, file=sys.stderr)
+            return 2
+        i += 1
+
+    if story is not None:
+        wanted = normalize_story(story)
+        if wanted is None:
+            print(f"atlas: bad story: {story}", file=sys.stderr)
+            return 2
+        story = wanted
+    if by not in BUCKETS:
+        print(f"atlas: bad bucket: {by}", file=sys.stderr)
+        return 2
+    try:
+        cutoff = parse_age(older)
+    except ValueError:
+        print(f"atlas: bad age: {older}", file=sys.stderr)
+        return 2
+
+    if list_only:
+        return archive_list()
+    if restore is not None:
+        return archive_restore(restore, apply_move)
+
+    selected: list[tuple[dict, str, int]] = []
+    skipped_repo = skipped_marked = 0
+    scanned, _skipped_roots = scan()
+    for item in scanned:
+        path = item["path"]
+        if item["kind"] != "artifact":
+            continue
+        when = datetime.fromtimestamp(item["mtime"]).date()
+        found = item.get("story")
+        if story is not None:
+            if found != story:
+                continue
+            bucket = f"stories/{story}"
+        else:
+            if when >= cutoff:
+                continue
+            bucket = (
+                f"stories/{found}" if by == "story" and found else bucket_for(when, by)
+            )
+        if item.get("marked"):
+            skipped_marked += 1
+            continue
+        if in_repo(path):
+            skipped_repo += 1
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        selected.append((item, bucket, size))
+
+    buckets: dict[str, list[tuple[dict, str, int]]] = {}
+    for entry in selected:
+        buckets.setdefault(entry[1], []).append(entry)
+    files = "file" if len(selected) == 1 else "files"
+    label = f" for {story}" if story else ""
+    header = f"atlas: {len(selected)} {files}{label} -> {home_rel(ARCHIVE)}"
+    if not apply_move:
+        header += " (dry run; add --apply to move)"
+    print(header)
+    for bucket, entries in sorted(
+        buckets.items(), key=lambda kv: (-max(e[0]["mtime"] for e in kv[1]), kv[0])
+    ):
+        size = sum(e[2] for e in entries)
+        line = (
+            f"{bucket}  {len(entries)} {'file' if len(entries) == 1 else 'files'}  "
+            f"{human_size(size)}"
+        )
+        if bucket.startswith("stories/"):
+            days = [datetime.fromtimestamp(e[0]["mtime"]).date() for e in entries]
+            line += f"  ({min(days)} → {max(days)})"
+        print(line)
+    skipped = []
+    if skipped_repo:
+        skipped.append(f"{skipped_repo} in a git repo")
+    if skipped_marked:
+        skipped.append(f"{skipped_marked} marked for review")
+    if skipped:
+        print(f"skipped: {', '.join(skipped)}")
+    if not apply_move:
+        return 0
+
+    manifest = load_manifest()
+    moved: list[Path] = []
+    for item, bucket, size in selected:
+        path = item["path"]
+        rel = home_rel(path)
+        try:
+            dest = unique_dest(dest_for(bucket, path))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest))
+        except (OSError, ValueError) as err:
+            print(f"atlas: could not archive {rel}: {err}", file=sys.stderr)
+            continue
+        manifest["items"].append(
+            {
+                "path": str(path),
+                "dest": str(dest),
+                "bucket": bucket,
+                "archived_on": date.today().isoformat(),
+                "size": size,
+            }
+        )
+        moved.append(path)
+        prune_empty(path.parent)
+
+    if moved:
+        try:
+            save_manifest(manifest["items"])
+        except OSError as err:
+            print(f"atlas: could not write manifest: {err}", file=sys.stderr)
+            return 1
+
+    state = load_state()
+    for path in moved:
+        state.pop(str(path), None)
+    items, skipped_roots = scan()
+    print(write_index(items, state, skipped_roots))
     return 0
 
 
 def main(argv: list[str]) -> int:
+    if argv in (["help"], ["--help"], ["-h"]):
+        print(HELP)
+        return 0
     if argv == ["--self-test"]:
         self_test()
         print("self-test ok")
         return 0
+    if argv[:1] == ["archive"]:
+        return archive(argv[1:])
     if argv[:1] == ["theme"]:
         return theme(argv[1:])
     if argv[:1] == ["review"]:
@@ -1254,12 +1973,14 @@ def main(argv: list[str]) -> int:
     if argv not in ([], ["open"]):
         print(
             f"atlas: unknown argument: {argv[0]} "
-            "(use `atlas`, `atlas open`, `atlas theme`, `atlas review` or `atlas --self-test`)",
+            "(use `atlas`, `atlas open`, `atlas archive`, `atlas theme`, `atlas review` "
+            "or `atlas --self-test`; `atlas help` explains them)",
             file=sys.stderr,
         )
         return 2
 
-    print(write_index(scan(), load_state()))
+    items, skipped = scan()
+    print(write_index(items, load_state(), skipped))
 
     if argv == ["open"]:
         opener = "open" if sys.platform == "darwin" else "xdg-open"
