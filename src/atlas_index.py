@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -66,6 +67,10 @@ OUTPUT = HOME / "atlas.html"
 STATE = HOME / ".config" / "atlas" / "state.json"
 STATE_KEYS = ("title", "summary", "project", "kind", "first_seen", "last_seen", "removed_on")
 PREVIEW_DIR = HOME / ".cache" / "atlas" / "preview"
+
+# Preview rendering is one cmark process per file; a handful in flight hides the
+# fork cost without hammering the machine.
+WORKERS = min(8, os.cpu_count() or 4)
 
 CONFIG = HOME / ".config" / "atlas" / "config.json"
 
@@ -365,33 +370,35 @@ def read_text(path: Path) -> str | None:
 
 def scan() -> list[dict]:
     roots = dict(ROOTS)
-    items = []
-    for label, path in iter_files():
-        text = read_text(path)
-        if text is None:
-            continue
-        is_md = path.suffix.lower() in MD_EXTS
-        stem = path.stem
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        broken, missing = check_links(path, text, is_md)
-        items.append(
-            {
-                "path": path,
-                "project": label,
-                "rel": str(path.relative_to(roots[label])),
-                "kind": classify(path),
-                "title": markdown_title(text, stem) if is_md else html_title(text, stem),
-                "summary": markdown_summary(text) if is_md else html_summary(text),
-                "mtime": mtime,
-                "broken": broken,
-                "missing": missing,
-                "marked": has_marker(text, is_md),
-            }
-        )
-    return items
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        results = pool.map(lambda found: scan_one(found, roots), iter_files())
+        return [item for item in results if item is not None]
+
+
+def scan_one(found: tuple[str, Path], roots: dict[str, Path]) -> dict | None:
+    label, path = found
+    text = read_text(path)
+    if text is None:
+        return None
+    is_md = path.suffix.lower() in MD_EXTS
+    stem = path.stem
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    broken, missing = check_links(path, text, is_md)
+    return {
+        "path": path,
+        "project": label,
+        "rel": str(path.relative_to(roots[label])),
+        "kind": classify(path),
+        "title": markdown_title(text, stem) if is_md else html_title(text, stem),
+        "summary": markdown_summary(text) if is_md else html_summary(text),
+        "mtime": mtime,
+        "broken": broken,
+        "missing": missing,
+        "marked": has_marker(text, is_md),
+    }
 
 
 # --- state -------------------------------------------------------------------
@@ -410,10 +417,15 @@ def load_state() -> dict[str, dict]:
 
 def save_state(files: dict[str, dict]) -> None:
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(
-        json.dumps({"version": 2, "files": files}, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    data = json.dumps({"version": 2, "files": files}, indent=2, sort_keys=True)
+    try:
+        # Palette keys its cache on the file's mtime; an identical rewrite would
+        # make it re-read every entry for nothing.
+        if STATE.read_text(encoding="utf-8") == data:
+            return
+    except OSError:
+        pass
+    STATE.write_text(data, encoding="utf-8")
 
 
 def reconcile(items: list[dict], state: dict[str, dict]) -> tuple[dict[str, dict], list[dict]]:
@@ -1042,6 +1054,14 @@ def ensure_deps() -> bool:
     """Check the renderer atlas needs and install it when missing."""
     if shutil.which(CMARK):
         return True
+    # A failed install must not rerun brew on every invocation.
+    stamp = PREVIEW_DIR.parent / "cmark-missing"
+    try:
+        if time.time() - stamp.stat().st_mtime < 24 * 60 * 60:
+            print(f"atlas: {CMARK} missing; retry paused (delete {home_rel(stamp)})", file=sys.stderr)
+            return False
+    except OSError:
+        pass
     cmd = (
         ["brew", "install", CMARK]
         if sys.platform == "darwin"
@@ -1056,6 +1076,8 @@ def ensure_deps() -> bool:
         subprocess.run(cmd, check=True, timeout=600, env=env)
     except (OSError, subprocess.SubprocessError) as err:
         print(f"atlas: install failed ({err}); run `{' '.join(cmd)}`", file=sys.stderr)
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text("", encoding="utf-8")
         return False
     return shutil.which(CMARK) is not None
 
@@ -1081,6 +1103,12 @@ def wrap_preview(body: str, path: Path) -> str:
 
 def render_preview(path: Path) -> Path | None:
     text = strip_front_matter(path.read_text(encoding="utf-8", errors="replace"))
+    digest = hashlib.sha1(str(path).encode() + b"\0" + text.encode()).hexdigest()[:16]
+    out = PREVIEW_DIR / f"{digest}.html"
+    # shortcut: a cached preview keeps the CSS it was rendered with; wipe
+    # ~/.cache/atlas/preview after changing PREVIEW_CSS.
+    if out.exists():
+        return out
     try:
         proc = subprocess.run(
             CMARK_ARGS,
@@ -1094,8 +1122,6 @@ def render_preview(path: Path) -> Path | None:
     if proc.returncode != 0:
         return None
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha1(str(path).encode() + b"\0" + text.encode()).hexdigest()[:16]
-    out = PREVIEW_DIR / f"{digest}.html"
     out.write_text(wrap_preview(proc.stdout, path), encoding="utf-8")
     return out
 
@@ -1114,9 +1140,11 @@ def prune_previews(keep: set[Path]) -> None:
 def write_index(items: list[dict], state: dict[str, dict]) -> str:
     """Previews, state reconcile, rewrite OUTPUT; return the summary line."""
     if ensure_deps():
-        for item in items:
-            if item["path"].suffix.lower() in MD_EXTS:
-                item["preview"] = render_preview(item["path"])
+        markdown = [i for i in items if i["path"].suffix.lower() in MD_EXTS]
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            previews = pool.map(render_preview, [i["path"] for i in markdown])
+            for item, preview in zip(markdown, previews):
+                item["preview"] = preview
         prune_previews({i["preview"] for i in items if i.get("preview")})
     merged, tombstones = reconcile(items, state)
     save_state(merged)
