@@ -119,6 +119,19 @@ into a private git repo, so a human can read them on another machine.
 `repo` is required and `branch` defaults to `main`. One target means a bare
 `atlas send`; several need `--to <name>`.
 
+An optional `notify` block next to `targets` posts to ntfy after a push that
+changed something — never on a no-op or a failure, and a dead listener only
+prints a warning:
+
+```json
+"notify": { "url": "https://ntfy.myleshenp.dev", "topic": "atlas-review",
+            "site": "https://atlas.myleshenp.dev", "token": "" }
+```
+
+The other machine subscribes with `ntfy subscribe atlas-review` and pulls when
+the message arrives; `site` is only the click target, `token` goes out as
+`Authorization: Bearer`.
+
 The repo gets `index.html`, each artifact at its home-relative path
 (`dev/foo/PLAN.md`, so links between artifacts keep working) and the rendered
 preview of every Markdown file under `_preview/`. Every send rewrites the tree

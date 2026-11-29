@@ -20,6 +20,7 @@ import calendar
 import contextlib
 import hashlib
 import html
+import http.client
 import io
 import json
 import os
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -1624,6 +1626,124 @@ def self_test() -> None:
         except SendError:
             pass
 
+    # Notify: config parsing, the payload ntfy receives, and the push-only rule.
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "config.json"
+        good = {
+            "send": {
+                "targets": {"review": {"repo": "git@h:o/r.git"}},
+                "notify": {
+                    "url": "https://n.example/",
+                    "topic": "atlas-review",
+                    "site": "https://atlas.example",
+                    "token": "",
+                },
+            }
+        }
+        cfg.write_text(json.dumps(good), encoding="utf-8")
+        notify = notify_config(cfg)
+        assert notify == {
+            "url": "https://n.example/",
+            "topic": "atlas-review",
+            "site": "https://atlas.example",
+            "token": "",
+        }, notify
+        cfg.write_text(
+            json.dumps(
+                {
+                    "send": {
+                        "targets": {"review": {"repo": "r"}},
+                        "notify": {"url": "https://n.example", "topic": "t"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert notify_config(cfg) == {
+            "url": "https://n.example",
+            "topic": "t",
+            "site": "",
+            "token": "",
+        }
+        cfg.write_text(
+            json.dumps({"send": {"targets": {"review": {"repo": "r"}}}}),
+            encoding="utf-8",
+        )
+        assert notify_config(cfg) is None  # no notify key: stay quiet
+        for bad in (
+            {"topic": "t"},
+            {"url": "https://n"},
+            {"url": "n", "topic": ""},
+            {"url": "n", "topic": "t", "token": 3},
+            "oops",
+        ):
+            cfg.write_text(
+                json.dumps(
+                    {"send": {"targets": {"review": {"repo": "r"}}, "notify": bad}}
+                ),
+                encoding="utf-8",
+            )
+            try:
+                notify_config(cfg)
+                raise AssertionError(f"notify_config accepted {bad!r}")
+            except SendError:
+                pass
+
+        sent: list = []
+
+        def fake_opener(request, timeout=None):
+            sent.append((request, timeout))
+            return io.BytesIO(b"")
+
+        def boom(request, timeout=None):
+            raise AssertionError("notify ran when it should not have")
+
+        rels = ["dev/x/PLAN.md", "learning/y/page.html"]
+        assert notify_push(True, notify, rels, fake_opener) is True
+        request, timeout = sent[-1]
+        assert request.full_url == "https://n.example/atlas-review", request.full_url
+        assert request.get_method() == "POST" and timeout == 10, (
+            request.get_method(),
+            timeout,
+        )
+        assert request.get_header("Title") == "atlas: 2 artifacts for review"
+        assert request.get_header("Click") == "https://atlas.example"
+        assert request.get_header("Tags") == "memo"
+        assert request.get_header("Authorization") is None
+        assert (
+            request.data
+            == b"2 artifacts sent for review: dev/x/PLAN.md, learning/y/page.html"
+        )
+        assert (
+            notify_push(True, {**notify, "token": "k"}, ["dev/x.md"], fake_opener)
+            is True
+        )
+        assert sent[-1][0].get_header("Authorization") == "Bearer k"
+        assert sent[-1][0].get_header("Title") == "atlas: 1 artifact for review"
+        assert sent[-1][0].data == b"1 artifact sent for review: dev/x.md"
+        notify_push(True, {**notify, "site": ""}, ["a", "b", "c", "d"], fake_opener)
+        assert sent[-1][0].data.endswith(b"a, b, c, +1 more"), sent[-1][0].data
+        assert sent[-1][0].get_header("Click") is None
+        # The order contract: no push, or no notify config, means no request.
+        assert notify_push(False, notify, rels, boom) is False
+        assert notify_push(True, None, rels, boom) is False
+        assert notify_push(False, None, rels, boom) is False
+        # A dead listener warns once and leaves the send a success.
+
+        def broken(request, timeout=None):
+            raise OSError("Connection refused")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert notify_push(True, notify, rels, broken) is False
+        assert "atlas: notify failed: Connection refused" in err.getvalue(), (
+            err.getvalue()
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert post_notify(notify, "t", "b", broken) is False
+
+    assert "send.notify" in HELP
+
     # An unconfigured send explains itself and never traces.
     with tempfile.TemporaryDirectory() as tmp:
         done = subprocess.run(
@@ -1737,19 +1857,15 @@ CONFIGURE_SEND = (
     '{"repo": "git@github.com:you/atlas-review.git"}}}} to '
 )
 FILE_URI_RE = re.compile(r"file://[^\"'<>\s]+")
+NOTIFY_TIMEOUT = 10  # seconds; a push already landed, so never hang on the ping
 
 
 class SendError(Exception):
     """A failure while sending; the message is readable and printed without a traceback."""
 
 
-def send_config(path: Path = CONFIG) -> dict[str, dict] | None:
-    """`send.targets` from config.json as name -> {repo, branch}.
-
-    None when nothing is configured, so the caller can explain how. A malformed
-    block raises SendError: the user asked for this by name, so it must not fall
-    back to defaults the way apply_config does for a malformed whole file.
-    """
+def send_block(path: Path = CONFIG) -> dict | None:
+    """The `send` object from config.json, or None when the file has none."""
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1761,6 +1877,19 @@ def send_config(path: Path = CONFIG) -> dict[str, dict] | None:
     block = cfg["send"]
     if not isinstance(block, dict):
         raise SendError(f'{home_rel(path)}: "send" must be an object')
+    return block
+
+
+def send_config(path: Path = CONFIG) -> dict[str, dict] | None:
+    """`send.targets` from config.json as name -> {repo, branch}.
+
+    None when nothing is configured, so the caller can explain how. A malformed
+    block raises SendError: the user asked for this by name, so it must not fall
+    back to defaults the way apply_config does for a malformed whole file.
+    """
+    block = send_block(path)
+    if block is None:
+        return None
     raw = block.get("targets")
     if raw is None:
         return None
@@ -1776,6 +1905,68 @@ def send_config(path: Path = CONFIG) -> dict[str, dict] | None:
             raise SendError(f'send target "{name}": "branch" must be a string')
         targets[name] = {"repo": repo, "branch": branch}
     return targets or None
+
+
+def notify_config(path: Path = CONFIG) -> dict | None:
+    """`send.notify` as {url, topic, site, token}, or None to stay quiet."""
+    block = send_block(path)
+    if block is None or block.get("notify") is None:
+        return None
+    raw = block["notify"]
+    if not isinstance(raw, dict):
+        raise SendError(f'{home_rel(path)}: "send.notify" must be an object')
+    for key in ("url", "topic"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not value:
+            raise SendError(f'send notify needs a "{key}"')
+    site, token = raw.get("site") or "", raw.get("token") or ""
+    if not isinstance(site, str) or not isinstance(token, str):
+        raise SendError('send notify: "site" and "token" must be strings')
+    return {"url": raw["url"], "topic": raw["topic"], "site": site, "token": token}
+
+
+def post_notify(
+    cfg: dict, title: str, body: str, opener: Callable = urllib.request.urlopen
+) -> bool:
+    """POST one ntfy message; a failure warns and returns False, never raises."""
+    headers = {
+        "Title": title,
+        "Tags": "memo",
+        "Content-Type": "text/plain; charset=utf-8",
+    }
+    if cfg.get("site"):
+        headers["Click"] = cfg["site"]
+    if cfg.get("token"):
+        headers["Authorization"] = f"Bearer {cfg['token']}"
+    request = urllib.request.Request(
+        f"{cfg['url'].rstrip('/')}/{cfg['topic']}",
+        data=body.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with opener(request, timeout=NOTIFY_TIMEOUT) as response:
+            response.read()
+    except (OSError, http.client.HTTPException) as err:
+        print(f"atlas: notify failed: {err}", file=sys.stderr)
+        return False
+    return True
+
+
+def notify_push(
+    changed: bool,
+    cfg: dict | None,
+    rels: list[str],
+    opener: Callable = urllib.request.urlopen,
+) -> bool:
+    """Wake the other machine, but only after a push that really changed something."""
+    if not changed or cfg is None:
+        return False
+    count = len(rels)
+    files = "artifact" if count == 1 else "artifacts"
+    shown = ", ".join(rels[:3]) + (f", +{count - 3} more" if count > 3 else "")
+    title = f"atlas: {count} {files} for review"
+    return post_notify(cfg, title, f"{count} {files} sent for review: {shown}", opener)
 
 
 def pick_target(targets: dict[str, dict], name: str | None) -> tuple[str | None, int]:
@@ -1964,6 +2155,7 @@ def send(args: list[str]) -> int:
 
     try:
         targets = send_config()
+        notify = notify_config()
     except SendError as err:
         print(f"atlas: {err}", file=sys.stderr)
         return 1
@@ -2008,6 +2200,7 @@ def send(args: list[str]) -> int:
             return 1
     unchanged = "" if changed else " — no changes"
     print(f"atlas: sent {count} {files} to {name} ({shown}){unchanged}")
+    notify_push(changed, notify, sent)
     return 0
 
 
@@ -2243,6 +2436,8 @@ SEND (publishes files off this machine)
   Markdown previews under _preview/, rewritten whole on every send.
   The clone lives in ~/.cache/atlas/send/. Never send the whole index;
   ask the human before sending anything.
+  A `send.notify` entry (url, topic, optional site and token) posts to ntfy
+  after a push that changed something; it never fails the send.
 
 SCAN
   Roots are walked in parallel. A root still walking after {WALK_TIMEOUT} seconds
