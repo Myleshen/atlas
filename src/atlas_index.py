@@ -8,6 +8,9 @@ tombstones in the Removed section instead of vanishing from the index.
 `atlas review <path>...` acknowledges artifacts (and clears their in-file
 review marker) so they leave the inbox at the top of the index.
 
+`atlas send` publishes the review inbox to a private git repo configured under
+`send.targets` in config.json.
+
 `atlas --self-test` runs the assert-based checks of the parsing logic.
 """
 
@@ -27,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -128,7 +132,7 @@ SKIP_PREFIXES = ("http:", "https:", "mailto:", "data:", "javascript:")
 # anywhere in an HTML file. Attribute order and quoting are free; the name is
 # matched case-insensitively.
 FRONT_MATTER_RE = re.compile(
-    r"\A---[ \t]*\r?\n(.*?)(^---[ \t]*$|^\.\.\.[ \t]*$)", re.M | re.S
+    r"\A---[ \t]*\r?\n(.*?)(^---[ \t]*$|^\.\.\.[ \t]*$)", re.MULTILINE | re.DOTALL
 )
 HTML_MARKER_LINE_RE = re.compile(
     r"(?im)^[ \t]*<meta\b(?=[^>]*\bname\s*=\s*[\"']?atlas-review[\"']?)[^>]*>[ \t]*\r?\n?"
@@ -239,7 +243,7 @@ def markdown_summary(text: str, limit: int = 180) -> str:
     in_code = False
     for raw in strip_front_matter(text).splitlines():
         line = raw.strip()
-        if line.startswith("```") or line.startswith("~~~"):
+        if line.startswith(("```", "~~~")):
             in_code = not in_code
             continue
         if in_code or not line:
@@ -337,6 +341,15 @@ def home_rel(path: Path) -> str:
         return "~/" + str(path.relative_to(HOME))
     except ValueError:
         return str(path)
+
+
+# How a row turns a path into an href; `atlas send` swaps in page-relative ones.
+Href = Callable[[Path], str]
+
+
+def as_href(path: Path) -> str:
+    """Default link target: a file:// URI, so the index works straight off disk."""
+    return path.as_uri()
 
 
 def root_of(path: Path) -> tuple[str, Path] | None:
@@ -862,7 +875,7 @@ layout();
 """
 
 
-def row_html(item: dict, sub: str = "") -> str:
+def row_html(item: dict, sub: str = "", href: Href = as_href) -> str:
     path: Path = item["path"]
     rel = item["rel"][len(sub) + 1:] if sub and item["rel"].startswith(sub + "/") else item["rel"]
     search = esc(
@@ -886,9 +899,9 @@ def row_html(item: dict, sub: str = "") -> str:
     return (
         f'<tr class="row" data-search="{search}" data-title="{esc(item["title"].lower())}"'
         f' data-mtime="{int(item["mtime"])}">'
-        f'<td class="ttl"><a class="t" href="{esc(target.as_uri())}" title="{esc(path)}">'
+        f'<td class="ttl"><a class="t" href="{esc(href(target))}" title="{esc(path)}">'
         f'{esc(item["title"])}</a>'
-        f'<a class="path" href="{esc(path.as_uri())}" title="source: {esc(path)}">'
+        f'<a class="path" href="{esc(href(path))}" title="source: {esc(path)}">'
         f"{esc(rel)}</a></td>"
         f'<td class="when"><time>{fmt_mtime(item["mtime"])}</time></td>'
         f'<td class="sum">{summary}</td>'
@@ -912,6 +925,7 @@ def proj_html(
     prefix: str = "",
     label: str | None = None,
     open: bool = False,
+    href: Href = as_href,
 ) -> str:
     """One project (or the root's top-level files) inside a root section."""
     items = sorted(items, key=lambda i: i["mtime"], reverse=True)
@@ -935,7 +949,7 @@ def proj_html(
     if artifacts:
         body += table_html(
             ("artifact", when, "summary"),
-            [row_html(i, sub) for i in artifacts],
+            [row_html(i, sub, href) for i in artifacts],
         )
     if docs:
         body += (
@@ -943,7 +957,7 @@ def proj_html(
             f"<summary>repo docs ({len(docs)})</summary>"
             + table_html(
                 ("artifact", when, "summary"),
-                [row_html(i, sub) for i in docs],
+                [row_html(i, sub, href) for i in docs],
             )
             + "</details>"
         )
@@ -951,7 +965,11 @@ def proj_html(
 
 
 def root_html(
-    name: str, items: list[dict], when: str = "modified", prefix: str = ""
+    name: str,
+    items: list[dict],
+    when: str = "modified",
+    prefix: str = "",
+    href: Href = as_href,
 ) -> str:
     """One scanned root, split into its projects. Collapsed by default."""
     newest = max(i["mtime"] for i in items)
@@ -964,7 +982,9 @@ def root_html(
         # The root's own top-level files always come first, then newest project.
         key=lambda kv: (kv[0] != "", -max(i["mtime"] for i in kv[1])),
     )
-    body = "".join(proj_html(name, sub, rows, when, prefix) for sub, rows in ordered)
+    body = "".join(
+        proj_html(name, sub, rows, when, prefix, href=href) for sub, rows in ordered
+    )
     return (
         f'<details class="root" data-key="{esc(prefix + "root:" + name)}"'
         f' data-name="{esc(name.lower())}"'
@@ -976,7 +996,7 @@ def root_html(
     )
 
 
-def inbox_html(items: list[dict]) -> str:
+def inbox_html(items: list[dict], href: Href = as_href) -> str:
     """The review inbox root: one card per root/project, newest first; empty when clear."""
     if not items:
         return ""
@@ -993,6 +1013,7 @@ def inbox_html(items: list[dict]) -> str:
             prefix="inbox:",
             label=f"~/{root}/{sub}" if sub else f"~/{root}",
             open=True,
+            href=href,
         )
         for (root, sub), rows in sorted(
             groups.items(), key=lambda kv: -max(i["mtime"] for i in kv[1])
@@ -1027,8 +1048,16 @@ def tomb_item(entry: dict) -> dict | None:
     }
 
 
-def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) -> str:
-    generated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def build_html(
+    items: list[dict],
+    tombstones: list[dict],
+    archived: tuple = (),
+    href: Href = as_href,
+    title: str = "atlas",
+    summary: str = "",
+    generated: str = "",
+) -> str:
+    generated = generated or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     n_art = sum(1 for i in items if i["kind"] == "artifact")
     n_doc = len(items) - n_art
     projects: dict[str, list[dict]] = {}
@@ -1044,8 +1073,8 @@ def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) 
 
     # The inbox is the first child of #groups so filter/sort/flat mode apply to it.
     review = inbox_items(items)
-    inbox = inbox_html(review)
-    sections = inbox + "".join(root_html(name, rows) for name, rows in ordered)
+    inbox = inbox_html(review, href)
+    sections = inbox + "".join(root_html(name, rows, href=href) for name, rows in ordered)
     review_meta = f" · {len(review)} to review" if review else ""
     empty = (
         '<p id="empty">No artifacts yet — nothing indexed under the scanned roots.</p>'
@@ -1058,7 +1087,7 @@ def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) 
     for entry in archived:
         archive_buckets.setdefault(str(entry.get("bucket", "")), []).append(entry)
     archive_rows = "".join(
-        f'<tr><td><a href="{esc((ARCHIVE / bucket).as_uri())}">{esc(bucket)}</a></td>'
+        f'<tr><td><a href="{esc(href(ARCHIVE / bucket))}">{esc(bucket)}</a></td>'
         f"<td>{len(entries)}</td>"
         f"<td>{human_size(sum(int(e.get('size', 0)) for e in entries))}</td></tr>"
         for bucket, entries in sorted(archive_buckets.items(), reverse=True)
@@ -1074,13 +1103,14 @@ def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) 
         else ""
     )
     archive_meta = f" · {len(archived)} archived" if archived else ""
+    summary_line = f'<p class="meta">{esc(summary)}</p>\n' if summary else ""
     # Collapsed by default and absent entirely while there is nothing removed.
     removed_section = (
         '<section id="removed">'
         '<h2 id="removed-heading">removed</h2>'
         f'<details data-key="removed"><summary>Removed ({len(tombs)})</summary>'
         + "".join(
-            root_html(name, rows, when="removed", prefix="removed:")
+            root_html(name, rows, when="removed", prefix="removed:", href=href)
             for name, rows in sorted(tomb_roots.items(), key=lambda kv: kv[0].lower())
         )
         + "</details></section>"
@@ -1093,16 +1123,16 @@ def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>atlas</title>
+<title>{esc(title)}</title>
 <link rel="icon" href="{FAVICON}">
 <style>{CSS}</style>
 </head>
 <body>
 <header>
-<h1 id="atlas">atlas</h1>
+<h1 id="atlas">{esc(title)}</h1>
 <p class="meta">Generated {generated} · {n_art} artifacts · {n_doc} docs{review_meta} · {len(tombstones)} removed{archive_meta}</p>
 <p class="meta">Roots: {esc(roots)}</p>
-</header>
+{summary_line}</header>
 <section id="artifacts">
 <h2 id="artifacts-heading">artifacts</h2>
 <div class="controls">
@@ -1135,6 +1165,7 @@ def build_html(items: list[dict], tombstones: list[dict], archived: tuple = ()) 
 def self_test() -> None:
     global ARCHIVE  # the flat-layout check points the archive at a temp dir
     global ROOTS, WALK_TIMEOUT, walk_root  # the scan checks fake these three
+    global HOME  # the send checks stage files under a throwaway home
     fm = "---\ntitle: x\n---\n\n# Real Title\n\nBody text here.\n"
     assert strip_front_matter(fm).lstrip().startswith("# Real Title")
     assert markdown_title(fm, "stem") == "Real Title"
@@ -1477,6 +1508,137 @@ def self_test() -> None:
         assert lines[2].startswith("stories/ZZ-9"), lines
         assert lines[3].startswith("stories/AA-1"), lines
 
+    # Send: the index keeps file:// links; a staged page only has page-relative ones.
+    page = build_html([art("dev", "p/x.md")], [])
+    assert (HOME / "dev" / "p" / "x.md").as_uri() in page
+    staged = build_html([art("dev", "p/x.md", marked=True)], [], href=tree_hrefs([]))
+    assert 'href="dev/p/x.md"' in staged and "file://" not in staged, staged
+    assert "_preview/" not in staged
+
+    # Selection: the inbox by default, explicit paths by request, a bad path refused.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = (Path(tmp) / "dev").resolve()
+        (root / "p").mkdir(parents=True)
+        marked = root / "p" / "plan.md"
+        marked.write_text("---\nreview: true\n---\n# Plan\n", encoding="utf-8")
+        plain = root / "p" / "page.html"
+        plain.write_text("<p>n</p>", encoding="utf-8")
+        saved, ROOTS = ROOTS, (("dev", root),)
+        try:
+            items = [scan_one(("dev", p), {"dev": root}) for p in (marked, plain)]
+            chosen, code = select_for_send(items, [])
+            assert code == 0 and [i["path"] for i in chosen] == [marked], chosen
+            chosen, code = select_for_send(items, [str(plain)])  # marker bypassed
+            assert code == 0 and [i["path"] for i in chosen] == [plain], chosen
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                chosen, code = select_for_send(items, [str(root / "nope.md")])
+            assert chosen is None and code == 1, (chosen, code)
+            assert "no such file" in err.getvalue(), err.getvalue()
+        finally:
+            ROOTS = saved
+
+    # Staging: index at the root, artifacts by home-relative path, previews under _preview/.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        home, out = base / "home", base / "stage"
+        md = home / "dev" / "p" / "PLAN.md"
+        md.parent.mkdir(parents=True)
+        md.write_text("---\nreview: true\n---\n# Plan\n", encoding="utf-8")
+        html_file = home / "learning" / "q" / "page.html"
+        html_file.parent.mkdir(parents=True)
+        html_file.write_text(
+            '<meta name="atlas-review" content="1"><p>x</p>', encoding="utf-8"
+        )
+        preview = base / "abc123.html"
+        preview.write_text(f'<a href="{md.as_uri()}">src</a>', encoding="utf-8")
+        saved_home = HOME
+        try:
+            HOME = home
+            pinned = art("dev", "p/PLAN.md", marked=True)
+            pinned["preview"] = preview
+            stage_tree([pinned, art("learning", "q/page.html", marked=True)], out)
+        finally:
+            HOME = saved_home
+        files = sorted(
+            p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()
+        )
+        assert files == [
+            "_preview/abc123.html",
+            "dev/p/PLAN.md",
+            "index.html",
+            "learning/q/page.html",
+        ], files
+        staged = (out / "index.html").read_text(encoding="utf-8")
+        assert 'href="dev/p/PLAN.md"' in staged, staged
+        assert 'href="_preview/abc123.html"' in staged
+        assert "file://" not in staged
+        assert "sent for review" in staged
+        link = (out / "_preview" / "abc123.html").read_text(encoding="utf-8")
+        assert "../dev/p/PLAN.md" in link, link  # a preview still reaches its source
+
+    # Config: named targets, branch defaults to main, several targets need --to.
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "config.json"
+        cfg.write_text(
+            json.dumps({"send": {"targets": {"review": {"repo": "git@h:o/r.git"}}}}),
+            encoding="utf-8",
+        )
+        targets = send_config(cfg)
+        assert targets == {"review": {"repo": "git@h:o/r.git", "branch": "main"}}, (
+            targets
+        )
+        assert pick_target(targets, None) == ("review", 0)
+        assert send_config(Path(tmp) / "absent.json") is None
+        cfg.write_text(
+            json.dumps(
+                {
+                    "send": {
+                        "targets": {
+                            "a": {"repo": "r1", "branch": "dev"},
+                            "b": {"repo": "r2"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        targets = send_config(cfg)
+        assert targets is not None and targets["a"]["branch"] == "dev", targets
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert pick_target(targets, None) == (None, 2)
+        assert "--to is required: a, b" in err.getvalue(), err.getvalue()
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert pick_target(targets, "nope") == (None, 2)
+        cfg.write_text(json.dumps({"send": {"targets": {"a": {}}}}), encoding="utf-8")
+        try:
+            send_config(cfg)
+            raise AssertionError("send_config accepted a target with no repo")
+        except SendError as err:
+            assert 'needs a "repo"' in str(err), err
+        cfg.write_text("{", encoding="utf-8")
+        try:
+            send_config(cfg)
+            raise AssertionError("send_config accepted broken JSON")
+        except SendError:
+            pass
+
+    # An unconfigured send explains itself and never traces.
+    with tempfile.TemporaryDirectory() as tmp:
+        done = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "send"],
+            env={**os.environ, "HOME": tmp},
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 1, (done.returncode, done.stderr)
+        assert "no send target configured" in done.stderr, done.stderr
+        assert "Traceback" not in done.stderr
+    assert "atlas send" in HELP
+
 
 # --- dependencies and markdown previews --------------------------------------
 
@@ -1544,6 +1706,7 @@ def render_preview(path: Path) -> Path | None:
         proc = subprocess.run(
             CMARK_ARGS,
             input=text,
+            check=False,
             capture_output=True,
             text=True,
             timeout=60,
@@ -1563,6 +1726,289 @@ def prune_previews(keep: set[Path]) -> None:
     for stale in PREVIEW_DIR.glob("*.html"):
         if stale not in keep:
             stale.unlink(missing_ok=True)
+
+
+# --- send --------------------------------------------------------------------
+
+SEND_DIR = HOME / ".cache" / "atlas" / "send"
+SEND_USAGE = "usage: atlas send [--to <name>] [path]..."
+CONFIGURE_SEND = (
+    'atlas: no send target configured; add {"send": {"targets": {"review": '
+    '{"repo": "git@github.com:you/atlas-review.git"}}}} to '
+)
+FILE_URI_RE = re.compile(r"file://[^\"'<>\s]+")
+
+
+class SendError(Exception):
+    """A failure while sending; the message is readable and printed without a traceback."""
+
+
+def send_config(path: Path = CONFIG) -> dict[str, dict] | None:
+    """`send.targets` from config.json as name -> {repo, branch}.
+
+    None when nothing is configured, so the caller can explain how. A malformed
+    block raises SendError: the user asked for this by name, so it must not fall
+    back to defaults the way apply_config does for a malformed whole file.
+    """
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as err:
+        raise SendError(f"bad config {home_rel(path)}: {err}") from None
+    if not isinstance(cfg, dict) or cfg.get("send") is None:
+        return None
+    block = cfg["send"]
+    if not isinstance(block, dict):
+        raise SendError(f'{home_rel(path)}: "send" must be an object')
+    raw = block.get("targets")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SendError(f'{home_rel(path)}: "send.targets" must be an object')
+    targets: dict[str, dict] = {}
+    for name, spec in raw.items():
+        repo = spec.get("repo") if isinstance(spec, dict) else None
+        if not isinstance(repo, str) or not repo:
+            raise SendError(f'send target "{name}" needs a "repo"')
+        branch = spec.get("branch", "main")
+        if not isinstance(branch, str) or not branch:
+            raise SendError(f'send target "{name}": "branch" must be a string')
+        targets[name] = {"repo": repo, "branch": branch}
+    return targets or None
+
+
+def pick_target(targets: dict[str, dict], name: str | None) -> tuple[str | None, int]:
+    """One configured target needs no --to; several do."""
+    if name is None and len(targets) == 1:
+        return next(iter(targets)), 0
+    if name is None:
+        print(f"atlas: --to is required: {', '.join(sorted(targets))}", file=sys.stderr)
+        return None, 2
+    if name not in targets:
+        print(
+            f"atlas: unknown send target: {name} (have: {', '.join(sorted(targets))})",
+            file=sys.stderr,
+        )
+        return None, 2
+    return name, 0
+
+
+def select_for_send(
+    items: list[dict], paths: list[str]
+) -> tuple[list[dict] | None, int]:
+    """Inbox items by default; explicit paths are sent whether marked or not."""
+    if not paths:
+        return inbox_items(items), 0
+    targets, code = resolve_targets(paths)
+    if targets is None:
+        return None, code
+    by_path = {item["path"]: item for item in items}
+    chosen = []
+    for path in targets:
+        if path.suffix.lower() not in INDEX_EXTS:
+            print(
+                f"atlas: not a Markdown/HTML artifact: {home_rel(path)}",
+                file=sys.stderr,
+            )
+            return None, 1
+        item = by_path.get(path)
+        if item is None:  # excluded from the index, or its root was skipped this run
+            found = root_of(path)
+            item = scan_one((found[0], path), {found[0]: found[1]}) if found else None
+        if item is None:
+            print(f"atlas: could not read: {home_rel(path)}", file=sys.stderr)
+            return None, 1
+        chosen.append(item)
+    return chosen, 0
+
+
+def tree_hrefs(items: list[dict]) -> Href:
+    """Page-relative hrefs: artifact copies by home path, previews under _preview/."""
+    previews = {
+        i["preview"]: f"_preview/{i['preview'].name}" for i in items if i.get("preview")
+    }
+
+    def href(path: Path) -> str:
+        if path in previews:
+            return previews[path]
+        try:
+            return path.relative_to(HOME).as_posix()
+        except ValueError:
+            return path.name
+
+    return href
+
+
+# shortcut: only file:// links are retargeted; a preview's own relative links still
+# point at _preview/, fix when previews have to be navigable from the repo.
+def staged_links(text: str) -> str:
+    """Retarget a copied preview's file:// links at the staged tree ("../dev/x.md")."""
+
+    def repl(match: re.Match) -> str:
+        try:
+            target = Path(unquote(match.group(0)[len("file://") :]))
+            return "../" + target.relative_to(HOME).as_posix()
+        except ValueError:
+            return match.group(0)
+
+    return FILE_URI_RE.sub(repl, text)
+
+
+def stage_tree(items: list[dict], dest: Path) -> None:
+    """Write the page, the artifact copies and the previews into `dest`."""
+    href = tree_hrefs(items)
+    for item in items:
+        copy = dest / href(item["path"])
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(item["path"], copy)
+        if item.get("preview"):
+            out = dest / href(item["preview"])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                staged_links(read_text(item["preview"]) or ""), encoding="utf-8"
+            )
+    count = len(items)
+    files = "artifact" if count == 1 else "artifacts"
+    # The newest file's mtime, not the clock: an identical send must not churn.
+    newest = datetime.fromtimestamp(max(i["mtime"] for i in items)).strftime(
+        "%Y-%m-%d %H:%M"
+    )
+    dest.joinpath("index.html").write_text(
+        build_html(
+            items,
+            [],
+            href=href,
+            title="atlas · sent for review",
+            summary=f"{count} {files} sent for review",
+            generated=newest,
+        ),
+        encoding="utf-8",
+    )
+
+
+def mirror_tree(src: Path, dest: Path) -> None:
+    """Make `dest` match `src`, deleting stale files but never touching .git."""
+    for entry in dest.iterdir():
+        if entry.name == ".git":
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    shutil.copytree(src, dest, dirs_exist_ok=True)
+
+
+def git_run(args: list[str], cwd: Path) -> str:
+    """Run one git command in `cwd`; on failure raise SendError with git's reason."""
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise SendError(f"git {args[0]}: {err}") from None
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        reason = lines[-1] if lines else f"exit {proc.returncode}"
+        raise SendError(f"git {args[0]}: {reason}")
+    return proc.stdout
+
+
+def sync_target(name: str, spec: dict, src: Path, message: str) -> bool:
+    """Mirror the staged tree into the target's clone; return whether it pushed."""
+    clone = SEND_DIR / name
+    if (clone / ".git").is_dir():
+        git_run(["fetch", "--quiet", "origin"], clone)
+    else:
+        SEND_DIR.mkdir(parents=True, exist_ok=True)
+        git_run(["clone", "--quiet", spec["repo"], str(clone)], SEND_DIR)
+    remote = f"origin/{spec['branch']}"
+    known = bool(git_run(["branch", "-r", "--list", remote], clone).strip())
+    if known:
+        git_run(["reset", "--hard", remote], clone)  # a local mess heals itself
+    mirror_tree(src, clone)
+    git_run(["add", "-A"], clone)
+    # A branch that does not exist yet gets its first commit even if the clone,
+    # which followed some other default branch, happens to hold the same tree.
+    if known and not git_run(["status", "--porcelain"], clone).strip():
+        return False
+    git_run(["commit", "--quiet", "--allow-empty", "-m", message], clone)
+    git_run(["push", "--quiet", "origin", f"HEAD:{spec['branch']}"], clone)
+    return True
+
+
+def send(args: list[str]) -> int:
+    """Publish the review inbox, or the given paths, to a configured git repo."""
+    to: str | None = None
+    paths: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--to":
+            i += 1
+            if i >= len(args):
+                print(SEND_USAGE, file=sys.stderr)
+                return 2
+            to = args[i]
+        elif arg.startswith("-"):
+            print(SEND_USAGE, file=sys.stderr)
+            return 2
+        else:
+            paths.append(arg)
+        i += 1
+
+    try:
+        targets = send_config()
+    except SendError as err:
+        print(f"atlas: {err}", file=sys.stderr)
+        return 1
+    if not targets:
+        print(f"{CONFIGURE_SEND}{home_rel(CONFIG)}", file=sys.stderr)
+        return 1
+    name, code = pick_target(targets, to)
+    if name is None:
+        return code
+
+    scanned, _skipped = scan()
+    chosen, code = select_for_send(scanned, paths)
+    if chosen is None:
+        return code
+    if not chosen:
+        print("atlas: nothing marked for review; nothing sent")
+        return 0
+
+    # Only the files actually going out pay for a cmark run.
+    markdown = [i for i in chosen if i["path"].suffix.lower() in MD_EXTS]
+    if markdown and ensure_deps():
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            previews = pool.map(render_preview, [i["path"] for i in markdown])
+            for item, preview in zip(markdown, previews):
+                item["preview"] = preview
+
+    count = len(chosen)
+    files = "artifact" if count == 1 else "artifacts"
+    sent = [f"{i['project']}/{i['rel']}" for i in chosen]
+    shown = ", ".join(sent[:3]) + (f", +{count - 3} more" if count > 3 else "")
+    with tempfile.TemporaryDirectory(prefix="atlas-send-") as tmp:
+        stage_tree(chosen, Path(tmp))
+        try:
+            changed = sync_target(
+                name,
+                targets[name],
+                Path(tmp),
+                f"atlas send: {count} {files} ({date.today().isoformat()})",
+            )
+        except SendError as err:
+            print(f"atlas: {err}", file=sys.stderr)
+            return 1
+    unchanged = "" if changed else " — no changes"
+    print(f"atlas: sent {count} {files} to {name} ({shown}){unchanged}")
+    return 0
 
 
 # --- main --------------------------------------------------------------------
@@ -1758,6 +2204,7 @@ USAGE
   atlas theme <path>...   apply or refresh the house style on HTML artifacts
   atlas review <path>...  remove review markers, then refresh
   atlas review --all      acknowledge everything in the inbox
+  atlas send [opts] [p]   publish the review inbox to a git repo
   atlas archive [opts]    plan moving stale artifacts into ~/archive
   atlas help              this text
   atlas --self-test       built-in checks of the parsing logic
@@ -1786,6 +2233,17 @@ ARCHIVE (moves files; a dry run unless --apply)
   Files inside a git repo and files marked for review are never archived.
   Show the dry-run plan and get a human's OK before adding --apply.
 
+SEND (publishes files off this machine)
+  atlas send              send the review inbox (marked artifacts only)
+  atlas send <path>...    send those files whether marked or not
+  atlas send --to <name>  choose one when several targets are configured
+  Targets live under `send.targets` in config.json: a name, a git `repo`
+  (required) and a `branch` (default main). One target needs no --to.
+  The repo gets index.html, each artifact at its home-relative path and
+  Markdown previews under _preview/, rewritten whole on every send.
+  The clone lives in ~/.cache/atlas/send/. Never send the whole index;
+  ask the human before sending anything.
+
 SCAN
   Roots are walked in parallel. A root still walking after {WALK_TIMEOUT} seconds
   is skipped for that run with a warning; its existing index entries stay put.
@@ -1795,8 +2253,9 @@ FILES
   ~/.config/atlas/state.json            seen files, tombstones, story ids
   ~/.config/atlas/archive.json          archive manifest
   ~/.cache/atlas/preview/               rendered Markdown previews
+  ~/.cache/atlas/send/                  one git clone per send target
   ~/.config/atlas/config.json           optional: roots, exclude_paths,
-                                        output, archive
+                                        output, archive, send
 
 EXIT CODES
   0 ok · 1 refused or failed (not under a scanned root, missing file,
@@ -1970,11 +2429,13 @@ def main(argv: list[str]) -> int:
         return theme(argv[1:])
     if argv[:1] == ["review"]:
         return review(argv[1:])
+    if argv[:1] == ["send"]:
+        return send(argv[1:])
     if argv not in ([], ["open"]):
         print(
             f"atlas: unknown argument: {argv[0]} "
-            "(use `atlas`, `atlas open`, `atlas archive`, `atlas theme`, `atlas review` "
-            "or `atlas --self-test`; `atlas help` explains them)",
+            "(use `atlas`, `atlas open`, `atlas archive`, `atlas theme`, `atlas review`, "
+            "`atlas send` or `atlas --self-test`; `atlas help` explains them)",
             file=sys.stderr,
         )
         return 2

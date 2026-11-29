@@ -44,6 +44,7 @@ atlas              # rescan, rewrite ~/atlas.html
 atlas open         # rescan, then open the index in the browser
 atlas review ~/dev/project/plan.html   # acknowledge artifacts
 atlas review --all                     # acknowledge everything in the inbox
+atlas send         # publish the review inbox to a private git repo
 atlas archive      # plan moving artifacts older than 6 months into ~/archive
 atlas archive --apply                  # do it; files in a git repo are never moved
 atlas archive --story PER-1234         # one ticket, whatever the file age
@@ -98,6 +99,38 @@ you leave out keeps its default.
 A malformed `config.json` prints a warning and falls back to the defaults.
 State lives in `~/.config/atlas/state.json`, rendered previews in
 `~/.cache/atlas/preview`.
+
+## Sending to a git repo
+
+`atlas send` copies the review inbox — the files carrying a review marker —
+into a private git repo, so a human can read them on another machine.
+`atlas send <path>...` sends those files whether they are marked or not.
+
+```json
+{
+  "send": {
+    "targets": {
+      "review": { "repo": "git@github.com:Myleshen/atlas-review.git", "branch": "main" }
+    }
+  }
+}
+```
+
+`repo` is required and `branch` defaults to `main`. One target means a bare
+`atlas send`; several need `--to <name>`.
+
+The repo gets `index.html`, each artifact at its home-relative path
+(`dev/foo/PLAN.md`, so links between artifacts keep working) and the rendered
+preview of every Markdown file under `_preview/`. Every send rewrites the tree
+whole, so the repo always mirrors the last one — nothing accumulates.
+
+The clone lives in `~/.cache/atlas/send/<target>/` and is fetched, hard-reset
+and pushed on each run, so a local mess heals itself. To read it on another
+machine, pull on a cron:
+
+```sh
+*/15 * * * * git -C ~/atlas-review pull --ff-only --quiet
+```
 
 ## License
 
