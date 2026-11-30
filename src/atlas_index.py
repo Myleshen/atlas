@@ -145,8 +145,10 @@ HTML_MARKER_RE = re.compile(
 REVIEW_VALUES = {"true", "yes", "1"}
 
 MD_LINK_RE = re.compile(r"\]\(\s*([^)\s]+)")
+MD_DEF_RE = re.compile(r"(?m)^[ \t]*\[[^\]]+\]:[ \t]*(\S+)")
 MD_ANCHOR_RE = re.compile(r"(?is)<a\s[^>]*href\s*=\s*[\"']([^\"']+)[\"']")
 HTML_LINK_RE = re.compile(r"(?is)(?:href|src)\s*=\s*[\"']([^\"']+)[\"']")
+SCHEME_RE = re.compile(r"(?i)^(?:[a-z][a-z0-9+.-]*:|//)")
 IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 ATX_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
@@ -317,6 +319,30 @@ def extract_links(text: str, is_markdown: bool) -> list[str]:
             continue
         targets.append(target)
     return targets
+
+
+def link_refs(path: Path, text: str) -> list[str]:
+    """Every raw reference in one artifact: href/src in HTML, links in Markdown."""
+    if path.suffix.lower() in MD_EXTS:
+        found = [(m.start(), m.group(1)) for m in MD_LINK_RE.finditer(text)]
+        found += [(m.start(), m.group(1)) for m in MD_DEF_RE.finditer(text)]
+        return [target for _, target in sorted(found)]
+    return [m.group(1) for m in HTML_LINK_RE.finditer(text)]
+
+
+def local_ref(raw: str) -> str | None:
+    """A reference that points at a sibling on disk, or None for a URL/anchor.
+
+    Drops the #fragment and ?query and decodes %20, so the result is a plain
+    relative path ready to resolve against the artifact's own directory.
+    """
+    target = html.unescape(raw).strip()
+    if not target or target.startswith("#") or SCHEME_RE.match(target):
+        return None
+    target = unquote(target.split("#")[0].split("?")[0]).strip()
+    if not target or target.startswith("/"):
+        return None
+    return target
 
 
 def check_links(path: Path, text: str, is_markdown: bool) -> tuple[int, list[str]]:
@@ -1628,6 +1654,94 @@ def self_test() -> None:
         link = (out / "_preview" / "abc123.html").read_text(encoding="utf-8")
         assert "../dev/p/PLAN.md" in link, link  # a preview still reaches its source
 
+    # Linked files: what an artifact points at comes along, a few levels deep.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        home = base / "home"
+        dev = home / "dev" / "p"
+        dev.mkdir(parents=True)
+        (dev / "doc.html").write_text(
+            '<a href="arch.md">a</a> <img src="pic%20one.png">'
+            ' <a href="https://x.test/y.md">e</a> <a href="#top">t</a>'
+            ' <a href="/etc/hosts">abs</a> <a href="gone.md">g</a>'
+            ' <a href="../../../outside.md">o</a> <a href="../sibling.md">s</a>'
+            ' <a href="node_modules/x.md">n</a> <a href="sub/">d</a>',
+            encoding="utf-8",
+        )
+        (dev / "arch.md").write_text("[b](deep2.md)\n", encoding="utf-8")
+        (dev / "deep2.md").write_text("[c](deep3.md)\n", encoding="utf-8")
+        (dev / "deep3.md").write_text("[d](deep4.md)\n", encoding="utf-8")
+        (dev / "deep4.md").write_text("# too deep\n", encoding="utf-8")
+        (dev / "pic one.png").write_bytes(b"png")
+        (home / "dev" / "sibling.md").write_text("x", encoding="utf-8")
+        (base / "outside.md").write_text("x", encoding="utf-8")  # one level above $HOME
+        (dev / "node_modules").mkdir()
+        (dev / "node_modules" / "x.md").write_text("x", encoding="utf-8")
+        (dev / "sub").mkdir()
+        (dev / "sub" / "index.html").write_text("<p>i</p>", encoding="utf-8")
+        saved_home = HOME
+        try:
+            HOME = home
+            got = collect_linked(dev / "doc.html")
+        finally:
+            HOME = saved_home
+        assert got == {
+            dev / "arch.md",
+            dev / "deep2.md",
+            dev / "deep3.md",
+            dev / "pic one.png",
+            home / "dev" / "sibling.md",
+            dev / "sub" / "index.html",
+        }, got
+        # The cap holds even when one page links more than it.
+        many = home / "many"
+        many.mkdir()
+        targets = []
+        for n in range(LINK_CAP + 50):
+            (many / f"f{n}.md").write_text("x", encoding="utf-8")
+            targets.append(f'<a href="f{n}.md">f</a>')
+        (many / "hub.html").write_text("\n".join(targets), encoding="utf-8")
+        try:
+            HOME = home
+            capped = collect_linked(many / "hub.html")
+        finally:
+            HOME = saved_home
+        assert len(capped) == LINK_CAP, len(capped)
+        assert linked_note(set()) == ""
+        assert linked_note({dev / "a.md"}) == " (+1 linked file)"
+        assert linked_note({dev / "a.md", dev / "b.md"}) == " (+2 linked files)"
+
+    # Staging: linked files land at their home-relative path; a preview's own
+    # relative links are rebased, so they resolve from _preview/.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        home, out = base / "home", base / "stage"
+        page = home / "dev" / "q" / "page.html"
+        page.parent.mkdir(parents=True)
+        page.write_text('<a href="notes.md">n</a>', encoding="utf-8")
+        (page.parent / "notes.md").write_text("# N\n", encoding="utf-8")
+        preview = base / "prev.html"
+        preview.write_text(
+            '<a href="notes.md">n</a> <a href="#top">t</a>'
+            ' <a href="https://x.test">x</a>',
+            encoding="utf-8",
+        )
+        saved_home = HOME
+        try:
+            HOME = home
+            item = art("dev", "q/page.html", marked=True)
+            item["preview"] = preview
+            linked = stage_tree([item], out)
+        finally:
+            HOME = saved_home
+        assert linked == {page.parent / "notes.md"}, linked
+        assert (out / "dev" / "q" / "notes.md").is_file()
+        staged_preview = (out / "_preview" / "prev.html").read_text(encoding="utf-8")
+        assert 'href="../dev/q/notes.md"' in staged_preview, staged_preview
+        assert 'href="#top"' in staged_preview and 'href="https://x.test"' in (
+            staged_preview
+        )
+
     # Config: named targets, branch defaults to main, several targets need --to.
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "config.json"
@@ -2067,6 +2181,57 @@ def select_for_send(
     return chosen, 0
 
 
+# shortcut: 3 levels and 100 files cover an artifact's supporting docs; raise both
+# (and expect the clone to grow) if a page ever links a tree of notes.
+LINK_DEPTH = 3
+LINK_CAP = 100
+
+
+def collect_linked(root: Path, depth: int = LINK_DEPTH, cap: int = LINK_CAP) -> set[Path]:
+    """Real files inside $HOME that `root` links to, followed a few levels deep."""
+    home = HOME.resolve()
+    found: set[Path] = set()
+    seen = {root}
+    queue: list[tuple[Path, int]] = [(root, 0)]
+    while queue and len(found) < cap:
+        source, level = queue.pop(0)
+        if level >= depth:
+            continue
+        text = read_text(source)
+        if text is None:
+            continue
+        for raw in link_refs(source, text):
+            target = local_ref(raw)
+            if target is None:
+                continue
+            path = Path(os.path.normpath(source.parent / target))
+            if path in seen or "node_modules" in path.parts:
+                continue
+            try:
+                path.resolve().relative_to(home)
+            except ValueError:
+                continue
+            if path.is_dir():
+                path = path / "index.html"
+            if not path.is_file():
+                continue
+            seen.add(path)
+            if len(found) >= cap:
+                break
+            found.add(path)
+            if path.suffix.lower() in INDEX_EXTS:
+                queue.append((path, level + 1))
+    return found
+
+
+def linked_note(linked: set[Path]) -> str:
+    """The ` (+5 linked files)` suffix; empty when an artifact brought nothing."""
+    if not linked:
+        return ""
+    word = "file" if len(linked) == 1 else "files"
+    return f" (+{len(linked)} linked {word})"
+
+
 def tree_hrefs(items: list[dict]) -> Href:
     """Page-relative hrefs: artifact copies by home path, previews under _preview/."""
     previews = {
@@ -2084,23 +2249,43 @@ def tree_hrefs(items: list[dict]) -> Href:
     return href
 
 
-# shortcut: only file:// links are retargeted; a preview's own relative links still
-# point at _preview/, fix when previews have to be navigable from the repo.
-def staged_links(text: str) -> str:
-    """Retarget a copied preview's file:// links at the staged tree ("../dev/x.md")."""
+def staged_links(text: str, base: Path | None = None) -> str:
+    """Retarget a copied preview's links at the staged tree ("../dev/x.md").
 
-    def repl(match: re.Match) -> str:
+    `base` is the source artifact's directory: the preview sits under _preview/,
+    so its own relative links would otherwise resolve against the wrong folder.
+    """
+
+    def file_repl(match: re.Match) -> str:
         try:
             target = Path(unquote(match.group(0)[len("file://") :]))
             return "../" + target.relative_to(HOME).as_posix()
         except ValueError:
             return match.group(0)
 
-    return FILE_URI_RE.sub(repl, text)
+    def link_repl(match: re.Match) -> str:
+        target = local_ref(match.group(1))
+        if target is None or base is None:
+            return match.group(0)
+        path = Path(os.path.normpath(base / target))
+        try:
+            rel = path.relative_to(HOME).as_posix()
+        except ValueError:
+            return match.group(0)
+        if not path.is_file():
+            return match.group(0)
+        head = match.group(0)[: match.start(1) - match.start(0)]
+        return f'{head}../{rel}"'
+
+    return HTML_LINK_RE.sub(link_repl, FILE_URI_RE.sub(file_repl, text))
 
 
-def stage_tree(items: list[dict], dest: Path) -> None:
-    """Write the page, the artifact copies and the previews into `dest`."""
+def stage_tree(items: list[dict], dest: Path) -> set[Path]:
+    """Write the page, the artifact copies, their links and previews into `dest`.
+
+    Returns the linked files copied alongside the artifacts, for the caller's
+    summary line.
+    """
     href = tree_hrefs(items)
     for item in items:
         copy = dest / href(item["path"])
@@ -2110,8 +2295,15 @@ def stage_tree(items: list[dict], dest: Path) -> None:
             out = dest / href(item["preview"])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(
-                staged_links(read_text(item["preview"]) or ""), encoding="utf-8"
+                staged_links(read_text(item["preview"]) or "", item["path"].parent),
+                encoding="utf-8",
             )
+    linked = set().union(*(collect_linked(i["path"]) for i in items))
+    linked -= {item["path"] for item in items}
+    for path in linked:
+        copy = dest / href(path)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, copy)
     count = len(items)
     files = "artifact" if count == 1 else "artifacts"
     # The newest file's mtime, not the clock: an identical send must not churn.
@@ -2129,6 +2321,7 @@ def stage_tree(items: list[dict], dest: Path) -> None:
         ),
         encoding="utf-8",
     )
+    return linked
 
 
 def mirror_tree(src: Path, dest: Path) -> None:
@@ -2240,7 +2433,7 @@ def send(args: list[str]) -> int:
     sent = [f"{i['project']}/{i['rel']}" for i in chosen]
     shown = ", ".join(sent[:3]) + (f", +{count - 3} more" if count > 3 else "")
     with tempfile.TemporaryDirectory(prefix="atlas-send-") as tmp:
-        stage_tree(chosen, Path(tmp))
+        linked = stage_tree(chosen, Path(tmp))
         try:
             changed = sync_target(
                 name,
@@ -2252,7 +2445,7 @@ def send(args: list[str]) -> int:
             print(f"atlas: {err}", file=sys.stderr)
             return 1
     unchanged = "" if changed else " — no changes"
-    print(f"atlas: sent {count} {files} to {name} ({shown}){unchanged}")
+    print(f"atlas: sent {count} {files}{linked_note(linked)} to {name} ({shown}){unchanged}")
     notify_push(changed, notify, sent)
     return 0
 
@@ -2487,8 +2680,9 @@ SEND (publishes files off this machine)
   atlas send --to <name>  choose one when several targets are configured
   Targets live under `send.targets` in config.json: a name, a git `repo`
   (required) and a `branch` (default main). One target needs no --to.
-  The repo gets index.html, each artifact at its home-relative path and
-  Markdown previews under _preview/, rewritten whole on every send.
+  The repo gets index.html, each artifact at its home-relative path, the
+  local files it links to, and Markdown previews under _preview/, rewritten
+  whole on every send.
   The clone lives in ~/.cache/atlas/send/. Never send the whole index;
   ask the human before sending anything.
   A `send.notify` entry (url, topic, optional site and token) posts to ntfy
