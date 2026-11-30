@@ -738,6 +738,8 @@ p,li{color:var(--text)}
 a{color:var(--accent)}
 a:hover{text-decoration:underline}
 code{background:#101315;border:1px solid var(--line);border-radius:4px;padding:.05em .35em;font-size:.9em}
+code,th,td{overflow-wrap:anywhere}
+p,li,blockquote,summary,h1,h2,h3,h4{overflow-wrap:break-word}
 pre{background:#101315;border:1px solid var(--line);border-radius:6px;padding:.7rem .85rem;
 overflow-x:auto;font-size:.88em;margin:.6rem 0}
 pre code{background:none;border:none;padding:0}
@@ -747,7 +749,7 @@ th{color:var(--dim);font-weight:600;font-size:.85em;text-transform:uppercase;let
 tr:last-child td{border-bottom:none}
 blockquote{margin:1rem 0;padding:.5rem .9rem;border-left:3px solid var(--line);color:var(--dim)}
 hr{border:0;border-top:1px solid var(--line);margin:2rem 0}
-img{max-width:100%}
+img,video,svg{max-width:100%;height:auto}
 input,textarea,select,button{font:inherit;color:var(--text);background:#101315;
 border:1px solid var(--line);border-radius:5px}
 button,select{cursor:pointer;background:var(--panel)}
@@ -755,11 +757,19 @@ input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent)}
 input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
 button.primary,.opt.on{color:var(--bg)}
 ::selection{background:var(--accent);color:var(--bg)}
+@media (max-width:600px){body{padding:20px 14px 48px}}
 """
 
 # The block `atlas theme` injects into standalone HTML artifacts.
 THEME_RE = re.compile(r"<style data-atlas-theme>.*?</style>", re.DOTALL)
 THEME_BLOCK = f'<style data-atlas-theme>\n{THEME}\n</style>'
+# The injected block plus the prettier opt-out line above it, so a formatter leaves
+# the one-line rules alone. Matching it as a unit keeps a re-run from stacking comments.
+THEMED_RE = re.compile(
+    r"(?:<!-- prettier-ignore -->\s*)?<style data-atlas-theme>.*?</style>", re.DOTALL
+)
+VIEWPORT_RE = re.compile(r"""<meta[^>]*name=["']viewport["']""", re.IGNORECASE)
+VIEWPORT_META = '<meta name="viewport" content="width=device-width, initial-scale=1">'
 
 # Inline so the index stays a single file; a globe in the house accent.
 FAVICON = (
@@ -813,6 +823,14 @@ time{font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--muted);fon
 .tomb s{color:var(--muted)}
 .tomb .sum{opacity:.65}
 @media (max-width:600px){body{padding:20px 14px 48px}td.ttl{width:auto}td.when{width:90px}}
+@media (max-width:480px){
+  table.t,table.t tbody,table.t tr,table.t td{display:block;width:auto}
+  table.t thead{display:none}
+  table.t tr{padding:9px 4px;border-bottom:1px solid var(--line)}
+  table.t td{padding:2px 0;border:0}
+  table.t td.sum{padding-top:6px}
+  #q{flex:1 1 100%}
+}
 """
 
 PREVIEW_CSS = THEME + """
@@ -1384,6 +1402,37 @@ def self_test() -> None:
     assert "--bg:#0f1113" in refreshed and "--bg:#fff" not in refreshed
     assert theme_html("<html><body>x</body></html>") is None
 
+    # Mobile: long tokens wrap, and the index stacks rows below 480px.
+    assert "code,th,td{overflow-wrap:anywhere}" in THEME
+    assert "p,li,blockquote,summary,h1,h2,h3,h4{overflow-wrap:break-word}" in THEME
+    assert "@media (max-width:600px){body{padding:20px 14px 48px}}" in THEME
+    assert "@media (max-width:480px){" in CSS
+    assert "table.t thead{display:none}" in CSS
+    assert "#q{flex:1 1 100%}" in CSS
+
+    # Viewport: added when missing, before the theme block, never duplicated.
+    for _ in range(2):
+        page = theme_html(page)
+    assert len(VIEWPORT_RE.findall(page)) == 1, page
+    assert page.index(VIEWPORT_META) < page.index("data-atlas-theme")
+    assert len(THEME_RE.findall(page)) == 1, page
+    assert page.count("<!-- prettier-ignore -->") == 1, page
+    for meta in (
+        '<meta name="viewport" content="width=device-width">',
+        "<meta name='viewport' content='width=device-width'>",
+    ):
+        doc = f"<html><head>{meta}<title>x</title></head><body></body></html>"
+        for _ in range(2):
+            doc = theme_html(doc)
+        assert len(VIEWPORT_RE.findall(doc)) == 1, doc
+        assert doc.count("viewport") == 1, doc
+        assert doc.count("<!-- prettier-ignore -->") == 1, doc
+
+    # Preview cache invalidates on a stylesheet change, not on the file alone.
+    md_path = Path(tempfile.gettempdir()) / "atlas-preview.md"
+    assert preview_digest(md_path, "text") == preview_digest(md_path, "text")
+    assert preview_digest(md_path, "text") != preview_digest(md_path, "text", css="x")
+
     # Archive: calendar-aware ages, buckets, ticket ids and section rendering.
     ref = date(2026, 5, 17)
     assert parse_age("6m", ref) == date(2025, 11, 17)
@@ -1814,12 +1863,16 @@ def wrap_preview(body: str, path: Path) -> str:
 """
 
 
+def preview_digest(path: Path, text: str, css: str = PREVIEW_CSS) -> str:
+    """Cache key over the stylesheet too, so a theme change drops old previews."""
+    return hashlib.sha1(
+        css.encode() + b"\0" + str(path).encode() + b"\0" + text.encode()
+    ).hexdigest()[:16]
+
+
 def render_preview(path: Path) -> Path | None:
     text = strip_front_matter(path.read_text(encoding="utf-8", errors="replace"))
-    digest = hashlib.sha1(str(path).encode() + b"\0" + text.encode()).hexdigest()[:16]
-    out = PREVIEW_DIR / f"{digest}.html"
-    # shortcut: a cached preview keeps the CSS it was rendered with; wipe
-    # ~/.cache/atlas/preview after changing PREVIEW_CSS.
+    out = PREVIEW_DIR / f"{preview_digest(path, text)}.html"
     if out.exists():
         return out
     try:
@@ -2252,12 +2305,14 @@ def resolve_targets(args: list[str]) -> tuple[list[Path] | None, int]:
 
 def theme_html(text: str) -> str | None:
     """Inject the house theme, or refresh the copy already in the page."""
-    if THEME_RE.search(text):
-        return THEME_RE.sub(lambda _match: THEME_BLOCK, text, count=1)
+    lead = "" if VIEWPORT_RE.search(text) else VIEWPORT_META + "\n"
+    block = lead + "<!-- prettier-ignore -->\n" + THEME_BLOCK
+    if THEMED_RE.search(text):
+        return THEMED_RE.sub(lambda _match: block, text, count=1)
     at = text.lower().rfind("</head>")
     if at < 0:
         return None
-    return text[:at] + THEME_BLOCK + "\n" + text[at:]
+    return text[:at] + block + "\n" + text[at:]
 
 
 def theme(args: list[str]) -> int:
