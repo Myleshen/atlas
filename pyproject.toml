@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlas-index"
-version = "1.9.0"
+version = "1.10.0"
 description = "Index every Markdown and HTML artifact under your scanned roots into one themed atlas.html"
 readme = "README.md"
 requires-python = ">=3.10"
