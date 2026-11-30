@@ -20,7 +20,7 @@ Or take the versioned tarball from the
 `atlas`, `LICENSE`, `README.md`, `pyproject.toml` and `src/atlas_index.py`:
 
 ```sh
-tar -xzf atlas-1.10.0.tar.gz
+tar -xzf atlas-1.11.0.tar.gz
 ```
 
 Every release also ships `SHA256SUMS` for both assets, so you can verify with
