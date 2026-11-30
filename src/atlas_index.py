@@ -128,6 +128,9 @@ CMARK_ARGS = [
     "--unsafe",
 ]
 
+# Bump when the preview HTML changes shape; it is part of the preview cache key.
+RENDER_VERSION = 2
+
 SKIP_PREFIXES = ("http:", "https:", "mailto:", "data:", "javascript:")
 
 # Review marker: `review: true` in leading Markdown front matter, or a meta tag
@@ -1222,6 +1225,7 @@ def self_test() -> None:
     global ARCHIVE  # the flat-layout check points the archive at a temp dir
     global ROOTS, WALK_TIMEOUT, walk_root  # the scan checks fake these three
     global HOME  # the send checks stage files under a throwaway home
+    global RENDER_VERSION  # the digest check bumps the renderer
     fm = "---\ntitle: x\n---\n\n# Real Title\n\nBody text here.\n"
     assert strip_front_matter(fm).lstrip().startswith("# Real Title")
     assert markdown_title(fm, "stem") == "Real Title"
@@ -1337,6 +1341,18 @@ def self_test() -> None:
     assert "<p>hi</p>" in page  # body kept verbatim as HTML
     assert "file:///tmp/note.md" in page  # footer links back to the source
     assert page.startswith("<!DOCTYPE html>")
+
+    # Previews carry GitHub's heading anchors, so #fragments in links land.
+    page = wrap_preview("<h2>3. Wire protocol</h2>", Path("/tmp/note.md"))
+    assert '<h2 id="3-wire-protocol">3. Wire protocol</h2>' in page, page
+    slugged = heading_ids(
+        "<h2>The <code>palette.toml</code> [providers] table</h2>"
+        "<h3>Notes</h3><h3>Notes</h3><h4>Ünïcode — ok</h4>"
+    )
+    assert 'id="the-palettetoml-providers-table"' in slugged, slugged
+    assert "<code>palette.toml</code>" in slugged, slugged  # inner markup kept
+    assert 'id="notes"' in slugged and 'id="notes-1"' in slugged, slugged
+    assert 'id="ünïcode-ok"' in slugged, slugged
 
     page = build_html([art("dev", "p/x.md", marked=True)], [])
     assert 'data-title="p/x.md" data-mtime="1000"' in page  # sort keys present
@@ -1464,10 +1480,18 @@ def self_test() -> None:
         assert doc.count("viewport") == 1, doc
         assert doc.count("<!-- prettier-ignore -->") == 1, doc
 
-    # Preview cache invalidates on a stylesheet change, not on the file alone.
+    # Preview cache invalidates on a stylesheet or renderer change, not on the file alone.
     md_path = Path(tempfile.gettempdir()) / "atlas-preview.md"
-    assert preview_digest(md_path, "text") == preview_digest(md_path, "text")
-    assert preview_digest(md_path, "text") != preview_digest(md_path, "text", css="x")
+    stable = preview_digest(md_path, "text")
+    assert stable == preview_digest(md_path, "text")
+    assert stable != preview_digest(md_path, "text", css="x")
+    saved_render = RENDER_VERSION
+    try:
+        RENDER_VERSION = saved_render + 1
+        assert preview_digest(md_path, "text") != stable
+    finally:
+        RENDER_VERSION = saved_render
+    assert preview_digest(md_path, "text") == stable
 
     # Archive: calendar-aware ages, buckets, ticket ids and section rendering.
     ref = date(2026, 5, 17)
@@ -2009,7 +2033,39 @@ def ensure_deps() -> bool:
     return shutil.which(CMARK) is not None
 
 
+HEADING_RE = re.compile(r"(?is)<h([1-6])((?:\s[^>]*)?)>(.*?)</h\1\s*>")
+
+
+def heading_slug(text: str) -> str:
+    """The anchor GitHub gives a heading: lowercase words joined by hyphens.
+
+    Punctuation goes, `-`/`_` stay, and a run of whitespace becomes one hyphen.
+    """
+    kept = "".join(
+        ch for ch in text.lower() if ch.isalnum() or ch in "-_" or ch.isspace()
+    )
+    return "-".join(kept.split())
+
+
+def heading_ids(body: str) -> str:
+    """Add GitHub's anchor id to every heading, numbering repeats slug, slug-1."""
+    seen: dict[str, int] = {}
+
+    def repl(match: re.Match) -> str:
+        level, attrs, inner = match.group(1), match.group(2), match.group(3)
+        if re.search(r"(?i)\bid\s*=", attrs):
+            return match.group(0)  # the author already chose an anchor
+        base = heading_slug(html.unescape(re.sub(r"<[^>]+>", "", inner)))
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        ident = base if count == 0 else f"{base}-{count}"
+        return f'<h{level}{attrs} id="{ident}">{inner}</h{level}>'
+
+    return HEADING_RE.sub(repl, body)
+
+
 def wrap_preview(body: str, path: Path) -> str:
+    body = heading_ids(body)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2029,9 +2085,15 @@ def wrap_preview(body: str, path: Path) -> str:
 
 
 def preview_digest(path: Path, text: str, css: str = PREVIEW_CSS) -> str:
-    """Cache key over the stylesheet too, so a theme change drops old previews."""
+    """Cache key over the renderer and stylesheet too, so either change drops previews."""
     return hashlib.sha1(
-        css.encode() + b"\0" + str(path).encode() + b"\0" + text.encode()
+        css.encode()
+        + b"\0"
+        + str(RENDER_VERSION).encode()
+        + b"\0"
+        + str(path).encode()
+        + b"\0"
+        + text.encode()
     ).hexdigest()[:16]
 
 
