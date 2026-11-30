@@ -345,6 +345,16 @@ def local_ref(raw: str) -> str | None:
     return target
 
 
+def split_ref(raw: str) -> tuple[str, str]:
+    """A reference split into its path and the #fragment/?query that follows it."""
+    cut = len(raw)
+    for mark in ("#", "?"):
+        found = raw.find(mark)
+        if 0 <= found < cut:
+            cut = found
+    return raw[:cut], raw[cut:]
+
+
 def check_links(path: Path, text: str, is_markdown: bool) -> tuple[int, list[str]]:
     missing: list[str] = []
     for target in extract_links(text, is_markdown):
@@ -1742,6 +1752,47 @@ def self_test() -> None:
             staged_preview
         )
 
+    # Rendered Markdown: a linked .md goes out rendered under _preview/, and every
+    # staged HTML file points at that copy while the raw source stays put.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        home, out = base / "home", base / "stage"
+        page = home / "dev" / "q" / "page.html"
+        page.parent.mkdir(parents=True)
+        page.write_text(
+            '<a href="notes.md#top">n</a> <a href="notes.md?x=1">q</a>'
+            ' <a href="gone.md">g</a> <a href="https://x.test/y.md">e</a>'
+            ' <a href="//cdn.test/z.md">p</a> <a href="/etc/hosts">a</a>',
+            encoding="utf-8",
+        )
+        notes = page.parent / "notes.md"
+        notes.write_text("# N\n", encoding="utf-8")
+        preview = base / "prev.html"
+        preview.write_text('<a href="notes.md#top">n</a>', encoding="utf-8")
+        rendered = base / "rendered.html"
+        rendered.write_text("<p>n</p>", encoding="utf-8")
+        saved_home = HOME
+        try:
+            HOME = home
+            item = art("dev", "q/page.html", marked=True)
+            item["preview"] = preview
+            stage_tree([item], out, {notes: rendered})
+            stage_tree([art("dev", "q/page.html", marked=True)], base / "bare")
+        finally:
+            HOME = saved_home
+        staged = (out / "dev" / "q" / "page.html").read_text(encoding="utf-8")
+        assert 'href="../../_preview/rendered.html#top"' in staged, staged
+        assert 'href="../../_preview/rendered.html?x=1"' in staged, staged
+        assert 'href="gone.md"' in staged, staged  # never collected, left alone
+        assert 'href="https://x.test/y.md"' in staged, staged
+        assert 'href="//cdn.test/z.md"' in staged and 'href="/etc/hosts"' in staged
+        staged_preview = (out / "_preview" / "prev.html").read_text(encoding="utf-8")
+        assert 'href="rendered.html#top"' in staged_preview, staged_preview
+        assert (out / "dev" / "q" / "notes.md").is_file()  # the source still ships
+        assert (out / "_preview" / "rendered.html").is_file()
+        bare = (base / "bare" / "dev" / "q" / "page.html").read_text(encoding="utf-8")
+        assert 'href="notes.md#top"' in bare, bare  # unrendered: link stays
+
     # Config: named targets, branch defaults to main, several targets need --to.
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "config.json"
@@ -2187,7 +2238,9 @@ LINK_DEPTH = 3
 LINK_CAP = 100
 
 
-def collect_linked(root: Path, depth: int = LINK_DEPTH, cap: int = LINK_CAP) -> set[Path]:
+def collect_linked(
+    root: Path, depth: int = LINK_DEPTH, cap: int = LINK_CAP
+) -> set[Path]:
     """Real files inside $HOME that `root` links to, followed a few levels deep."""
     home = HOME.resolve()
     found: set[Path] = set()
@@ -2249,53 +2302,118 @@ def tree_hrefs(items: list[dict]) -> Href:
     return href
 
 
-def staged_links(text: str, base: Path | None = None) -> str:
-    """Retarget a copied preview's links at the staged tree ("../dev/x.md").
+def staged_links(
+    text: str,
+    base: Path | None = None,
+    page: str = "",
+    previews: dict[Path, str] | None = None,
+) -> str:
+    """Point a staged HTML file's links at the copy that actually landed in it.
 
-    `base` is the source artifact's directory: the preview sits under _preview/,
-    so its own relative links would otherwise resolve against the wrong folder.
+    `base` is the folder the links were written against, `page` this file's own
+    path in the staged tree, and `previews` maps a collected Markdown file to its
+    rendered copy under _preview/. A Markdown file that failed to render is
+    simply absent, so its link is left as written rather than made broken.
     """
+    rendered = previews or {}
+    here = os.path.dirname(page) or "."
+
+    def retarget(raw: str, rest: str) -> str | None:
+        """Where `raw` landed in the tree, relative to this file, or None."""
+        path = Path(os.path.normpath(raw))
+        if not path.is_absolute():
+            if base is None:
+                return None
+            path = Path(os.path.normpath(base / path))
+        try:
+            home_rel = path.relative_to(HOME).as_posix()
+        except ValueError:
+            return None
+        landed = rendered.get(path)
+        if landed is None:
+            if not path.is_file():
+                return None
+            landed = home_rel
+        return os.path.relpath(landed, here).replace(os.sep, "/") + rest
+
+    def attr_repl(match: re.Match) -> str:
+        head, rest = split_ref(html.unescape(match.group(1)).strip())
+        target = local_ref(head)
+        if target is None:
+            return match.group(0)
+        link = retarget(target, rest)
+        if link is None:
+            return match.group(0)
+        before = match.group(0)[: match.start(1) - match.start(0)]
+        return f'{before}{link}"'
 
     def file_repl(match: re.Match) -> str:
-        try:
-            target = Path(unquote(match.group(0)[len("file://") :]))
-            return "../" + target.relative_to(HOME).as_posix()
-        except ValueError:
-            return match.group(0)
+        head, rest = split_ref(unquote(match.group(0)[len("file://") :]))
+        link = retarget(head, rest)
+        return link if link is not None else match.group(0)
 
-    def link_repl(match: re.Match) -> str:
-        target = local_ref(match.group(1))
-        if target is None or base is None:
-            return match.group(0)
-        path = Path(os.path.normpath(base / target))
-        try:
-            rel = path.relative_to(HOME).as_posix()
-        except ValueError:
-            return match.group(0)
-        if not path.is_file():
-            return match.group(0)
-        head = match.group(0)[: match.start(1) - match.start(0)]
-        return f'{head}../{rel}"'
-
-    return HTML_LINK_RE.sub(link_repl, FILE_URI_RE.sub(file_repl, text))
+    return FILE_URI_RE.sub(file_repl, HTML_LINK_RE.sub(attr_repl, text))
 
 
-def stage_tree(items: list[dict], dest: Path) -> set[Path]:
+def render_previews(paths: list[Path]) -> dict[Path, str]:
+    """Rendered copies for the Markdown among `paths`; whatever fails drops out."""
+    markdown = [p for p in paths if p.suffix.lower() in MD_EXTS]
+    if not markdown or not ensure_deps():
+        return {}
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        made = list(pool.map(render_preview, markdown))
+    return {p: q for p, q in zip(markdown, made) if q is not None}
+
+
+def stage_tree(
+    items: list[dict],
+    dest: Path,
+    linked_previews: dict[Path, Path] | None = None,
+) -> set[Path]:
     """Write the page, the artifact copies, their links and previews into `dest`.
 
+    `linked_previews` maps a collected Markdown file to its rendered copy: both
+    land in the tree and links to the Markdown are pointed at the rendered one.
     Returns the linked files copied alongside the artifacts, for the caller's
     summary line.
     """
     href = tree_hrefs(items)
+    rendered = {p: f"_preview/{q.name}" for p, q in (linked_previews or {}).items()}
+    for source, cache in (linked_previews or {}).items():
+        out = dest / rendered[source]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            staged_links(
+                read_text(cache) or "", source.parent, rendered[source], rendered
+            ),
+            encoding="utf-8",
+        )
     for item in items:
-        copy = dest / href(item["path"])
+        page = href(item["path"])
+        copy = dest / page
         copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(item["path"], copy)
+        text = (
+            read_text(item["path"])
+            if item["path"].suffix.lower() in HTML_EXTS
+            else None
+        )
+        if text is None:
+            shutil.copyfile(item["path"], copy)
+        else:  # an artifact's links point at the staged copies, not the originals
+            copy.write_text(
+                staged_links(text, item["path"].parent, page, rendered),
+                encoding="utf-8",
+            )
         if item.get("preview"):
             out = dest / href(item["preview"])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(
-                staged_links(read_text(item["preview"]) or "", item["path"].parent),
+                staged_links(
+                    read_text(item["preview"]) or "",
+                    item["path"].parent,
+                    href(item["preview"]),
+                    rendered,
+                ),
                 encoding="utf-8",
             )
     linked = set().union(*(collect_linked(i["path"]) for i in items))
@@ -2421,19 +2539,19 @@ def send(args: list[str]) -> int:
         return 0
 
     # Only the files actually going out pay for a cmark run.
-    markdown = [i for i in chosen if i["path"].suffix.lower() in MD_EXTS]
-    if markdown and ensure_deps():
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            previews = pool.map(render_preview, [i["path"] for i in markdown])
-            for item, preview in zip(markdown, previews):
-                item["preview"] = preview
+    previews = render_previews([i["path"] for i in chosen])
+    for item in chosen:
+        item["preview"] = previews.get(item["path"])
+    linked = set().union(*(collect_linked(i["path"]) for i in chosen))
+    linked -= {i["path"] for i in chosen}
+    linked_previews = render_previews(sorted(linked))
 
     count = len(chosen)
     files = "artifact" if count == 1 else "artifacts"
     sent = [f"{i['project']}/{i['rel']}" for i in chosen]
     shown = ", ".join(sent[:3]) + (f", +{count - 3} more" if count > 3 else "")
     with tempfile.TemporaryDirectory(prefix="atlas-send-") as tmp:
-        linked = stage_tree(chosen, Path(tmp))
+        stage_tree(chosen, Path(tmp), linked_previews)
         try:
             changed = sync_target(
                 name,
@@ -2445,7 +2563,9 @@ def send(args: list[str]) -> int:
             print(f"atlas: {err}", file=sys.stderr)
             return 1
     unchanged = "" if changed else " — no changes"
-    print(f"atlas: sent {count} {files}{linked_note(linked)} to {name} ({shown}){unchanged}")
+    print(
+        f"atlas: sent {count} {files}{linked_note(linked)} to {name} ({shown}){unchanged}"
+    )
     notify_push(changed, notify, sent)
     return 0
 
@@ -2681,8 +2801,9 @@ SEND (publishes files off this machine)
   Targets live under `send.targets` in config.json: a name, a git `repo`
   (required) and a `branch` (default main). One target needs no --to.
   The repo gets index.html, each artifact at its home-relative path, the
-  local files it links to, and Markdown previews under _preview/, rewritten
-  whole on every send.
+  local files it links to, and previews of all Markdown under _preview/.
+  Markdown ships twice: the source as text/plain, and links point at the
+  rendered copy. Every send rewrites the tree whole.
   The clone lives in ~/.cache/atlas/send/. Never send the whole index;
   ask the human before sending anything.
   A `send.notify` entry (url, topic, optional site and token) posts to ntfy
