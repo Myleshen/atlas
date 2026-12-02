@@ -133,9 +133,12 @@ the message arrives; `site` is only the click target, `token` goes out as
 `Authorization: Bearer`.
 
 The repo gets `index.html`, each artifact at its home-relative path
-(`dev/foo/PLAN.md`, so links between artifacts keep working) and the rendered
-preview of every Markdown file under `_preview/`. Every send rewrites the tree
-whole, so the repo always mirrors the last one — nothing accumulates.
+(`dev/foo/PLAN.md`, so links between artifacts keep working), the local files
+the artifacts link to, and the rendered preview of every Markdown file under
+`_preview/`. Linked Markdown ships twice on purpose: the source stays there as
+`text/plain`, and the links point at its rendered copy, so a click lands on a
+page instead of raw Markdown. Every send rewrites the tree whole, so the repo
+always mirrors the last one — nothing accumulates.
 
 The clone lives in `~/.cache/atlas/send/<target>/` and is fetched, hard-reset
 and pushed on each run, so a local mess heals itself. To read it on another
